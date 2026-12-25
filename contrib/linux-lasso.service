@@ -1,0 +1,9 @@
+[Unit]
+Description=Linux Lasso: keep apps on their chosen CPU cores
+
+[Service]
+ExecStart=%h/.local/bin/lasso daemon
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
