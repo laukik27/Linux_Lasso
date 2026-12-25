@@ -1,26 +1,30 @@
 mod daemon;
+mod gui;
+mod lasso_menu;
 mod process;
 mod rules;
+mod stats;
 mod topology;
 
 use clap::{Parser, Subcommand};
 use rules::Rules;
 use std::process::ExitCode;
+use std::sync::atomic::AtomicBool;
 use topology::{Topology, format_list};
 
-/// Keep apps on the CPU cores you choose.
+/// Linux Lasso: keep apps on the CPU cores you choose. Opens the window when run without a command.
 #[derive(Parser)]
-#[command(name = "lasso", version)]
+#[command(name = "linux-lasso", version)]
 struct Cli {
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Subcommand)]
 enum Command {
     /// Show this machine's cores and the group names you can use
     Topology,
-    /// Save a rule, e.g. `lasso add game.exe vcache`
+    /// Save a rule, e.g. `linux-lasso add game.exe vcache`
     Add {
         /// Executable name, e.g. firefox or game.exe
         app: String,
@@ -52,9 +56,12 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(command: Command) -> Result<(), String> {
+fn run(command: Option<Command>) -> Result<(), String> {
     let topology = Topology::detect()?;
     let path = Rules::path()?;
+    let Some(command) = command else {
+        return gui::run(path, topology);
+    };
     match command {
         Command::Topology => {
             for (name, cpus) in &topology.groups {
@@ -84,14 +91,14 @@ fn run(command: Command) -> Result<(), String> {
         }
         Command::List => list(&Rules::load(&path)?)?,
         Command::Pin { target, cores } => pin(&target, &topology.resolve(&cores)?)?,
-        Command::Daemon => daemon::run(&path, &topology)?,
+        Command::Daemon => daemon::run(&path, &topology, &AtomicBool::new(false))?,
     }
     Ok(())
 }
 
 fn list(rules: &Rules) -> Result<(), String> {
     if rules.rules.is_empty() {
-        println!("no rules yet; add one with `lasso add <app> <cores>`");
+        println!("no rules yet; add one with `linux-lasso add <app> <cores>`");
         return Ok(());
     }
     let running = running()?;

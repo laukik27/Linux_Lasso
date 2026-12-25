@@ -8,17 +8,22 @@ use std::{fs, io, mem};
 
 /// PIDs this user can control: all of them for root, otherwise their own.
 pub fn controllable_pids() -> io::Result<Vec<i32>> {
-    let uid = unsafe { libc::geteuid() };
     let mut pids = Vec::new();
     for entry in fs::read_dir("/proc")?.flatten() {
         let Some(pid) = entry.file_name().to_str().and_then(|s| s.parse().ok()) else {
             continue;
         };
-        if uid == 0 || entry.metadata().is_ok_and(|m| m.uid() == uid) {
+        if controllable(pid) {
             pids.push(pid);
         }
     }
     Ok(pids)
+}
+
+/// Whether this user may move the process.
+pub fn controllable(pid: i32) -> bool {
+    let uid = unsafe { libc::geteuid() };
+    uid == 0 || fs::metadata(format!("/proc/{pid}")).is_ok_and(|m| m.uid() == uid)
 }
 
 /// Start time in clock ticks since boot; with the PID it identifies a process.
@@ -46,6 +51,18 @@ pub fn names(pid: i32) -> Vec<String> {
     }
     names.retain(|n| !n.is_empty());
     names
+}
+
+/// The most recognisable of a process's `names`.
+pub fn display_name(names: &[String]) -> &str {
+    let windows_app = |n: &&String| n.to_lowercase().ends_with(".exe");
+    let name = names
+        .iter()
+        .find(windows_app)
+        // Some services overwrite argv[0] with a status line; skip those.
+        .or_else(|| names.iter().find(|n| !n.contains(' ')))
+        .or(names.first());
+    name.map_or("?", String::as_str)
 }
 
 fn base_name(path: &str) -> String {
@@ -110,6 +127,18 @@ mod tests {
         assert_eq!(base_name("/usr/bin/firefox"), "firefox");
         assert_eq!(base_name(r"Z:\Games\My Game\game.exe"), "game.exe");
         assert_eq!(base_name("bash"), "bash");
+    }
+
+    #[test]
+    fn display_name_prefers_the_real_app() {
+        let names = |n: &[&str]| n.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let wine = names(&["wine64-preloader", "My Game.exe", "My Game.exe"]);
+        assert_eq!(display_name(&wine), "My Game.exe");
+        assert_eq!(
+            display_name(&names(&["sshd -D [listener]", "sshd"])),
+            "sshd"
+        );
+        assert_eq!(display_name(&[]), "?");
     }
 
     #[test]
