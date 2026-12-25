@@ -6,6 +6,7 @@ use crate::topology::{CpuSet, Topology, format_list};
 use std::collections::HashMap;
 use std::fs::{self, File, TryLockError};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 use std::{env, io, thread};
 
@@ -28,8 +29,11 @@ struct ActiveRule {
     cpus: CpuSet,
 }
 
-pub fn run(path: &Path, topology: &Topology) -> Result<(), String> {
+/// Runs until the process exits. `active` turns true once this watcher is the
+/// one applying rules, which may be after waiting for another to stop.
+pub fn run(path: &Path, topology: &Topology, active: &AtomicBool) -> Result<(), String> {
     let _lock = acquire_lock()?;
+    active.store(true, Ordering::Relaxed);
     let mut tracked: HashMap<i32, Tracked> = HashMap::new();
     let mut rules: Vec<ActiveRule> = Vec::new();
     let mut last_modified: Option<Option<SystemTime>> = None;
@@ -132,7 +136,8 @@ fn check(
     Some(t)
 }
 
-/// Two watchers would fight over the same processes, so allow one per user.
+/// Two watchers would fight over the same processes, so only one per user is
+/// active. Others (the window, the service) wait here and take over if it stops.
 fn acquire_lock() -> Result<File, String> {
     let uid = unsafe { libc::geteuid() };
     let dir = env::var_os("XDG_RUNTIME_DIR")
@@ -141,9 +146,14 @@ fn acquire_lock() -> Result<File, String> {
     fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let path = dir.join(format!("linux-lasso-{uid}.lock"));
     let file = File::create(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-    match file.try_lock() {
-        Ok(()) => Ok(file),
-        Err(TryLockError::WouldBlock) => Err("the watcher is already running".to_string()),
-        Err(TryLockError::Error(e)) => Err(format!("{}: {e}", path.display())),
-    }
+    let locked = match file.try_lock() {
+        Err(TryLockError::WouldBlock) => {
+            println!("another watcher is running, waiting for it to stop");
+            file.lock()
+        }
+        Err(TryLockError::Error(e)) => Err(e),
+        Ok(()) => Ok(()),
+    };
+    locked.map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(file)
 }
