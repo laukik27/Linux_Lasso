@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Linux Lasso
+GenericName=Process Manager
+Comment=Keep apps on the CPU cores you choose
+Exec=linux-lasso
+Icon=utilities-system-monitor
+Terminal=false
+Categories=System;Monitor;
+Keywords=cpu;core;affinity;process;lasso;
+StartupWMClass=linux-lasso
