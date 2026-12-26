@@ -1,0 +1,315 @@
+//! Lassoing a process from the window: the right-click menu and core picker.
+
+use crate::process;
+use crate::rules::{Rule, Rules};
+use crate::topology::{CpuSet, Topology, format_list, label};
+use eframe::egui::{self, RichText, Ui};
+use std::path::Path;
+
+/// The app or process that was right-clicked. Kept separately from the table, whose
+/// rows move while the menu is open.
+#[derive(Clone)]
+pub struct Target {
+    /// The one process to act on, or None for every process of the app.
+    pub pid: Option<i32>,
+    /// Name it has in the table.
+    pub name: String,
+    /// Name a rule is saved under.
+    app: String,
+    names: Vec<String>,
+    controllable: bool,
+    /// Where the core picker takes its starting selection from.
+    cores: Option<CpuSet>,
+    /// The saved rule that applies to it, if any.
+    rule: Option<Rule>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Scope {
+    /// Save a rule, applied by the watcher now and at every launch.
+    Always,
+    /// Move what is running now, saving nothing.
+    Once,
+}
+
+pub enum Action {
+    Lasso(Scope, String),
+    OpenPicker(Scope),
+    RemoveRule,
+}
+
+impl Target {
+    pub fn process(pid: i32, name: &str, rules_path: &Path) -> Self {
+        Self::new(Some(pid), pid, name, rules_path)
+    }
+
+    /// `pids` are the app's processes, of which there must be at least one.
+    pub fn app(pids: &[i32], name: &str, rules_path: &Path) -> Self {
+        // Some may belong to other users; describe one that can be moved.
+        let own = pids.iter().find(|p| process::controllable(**p));
+        Self::new(None, *own.unwrap_or(&pids[0]), name, rules_path)
+    }
+
+    fn new(only: Option<i32>, pid: i32, name: &str, rules_path: &Path) -> Self {
+        let mut names = process::names(pid);
+        if names.is_empty() {
+            names.push(name.to_string());
+        }
+        // The first matching rule wins, so that is the one to edit, even if it
+        // was saved under another of the process's names.
+        let rule = Rules::load(rules_path).ok().and_then(|r| {
+            r.rules
+                .into_iter()
+                .find(|r| process::matches(&names, &r.app))
+        });
+        Self {
+            pid: only,
+            name: name.to_string(),
+            app: rule.as_ref().map_or(name, |r| &r.app).to_string(),
+            names,
+            controllable: process::controllable(pid),
+            cores: process::affinity(pid).ok(),
+            rule,
+        }
+    }
+
+    pub fn apply(&self, scope: Scope, cores: &str, path: &Path, topology: &Topology) -> Outcome {
+        let cpus = topology.resolve(cores)?;
+        let list = format_list(&cpus);
+        match scope {
+            Scope::Always => {
+                let mut rules = Rules::load(path)?;
+                rules.set(&self.app, cores);
+                rules.save(path)?;
+                Ok(format!("{} will always run on cores {list}", self.app))
+            }
+            Scope::Once => match self.pid {
+                Some(pid) => self.move_process(pid, &cpus),
+                None => self.move_app(&cpus),
+            },
+        }
+    }
+
+    fn move_process(&self, pid: i32, cpus: &CpuSet) -> Outcome {
+        // The PID may have been reused since the menu was opened.
+        let names = process::names(pid);
+        if !names.iter().any(|n| self.names.contains(n)) {
+            return Err(format!("{} has exited", self.name));
+        }
+        process::set_affinity(pid, cpus).map_err(|e| format!("cannot move {}: {e}", self.name))?;
+        let list = format_list(cpus);
+        Ok(format!("Moved {} (PID {pid}) to cores {list}", self.name))
+    }
+
+    /// Looks the processes up again, as they come and go while the menu is open.
+    fn move_app(&self, cpus: &CpuSet) -> Outcome {
+        let pids = process::controllable_pids().map_err(|e| format!("cannot read /proc: {e}"))?;
+        let mut moved = 0;
+        for pid in pids {
+            if process::display_name(&process::names(pid)) != self.name {
+                continue;
+            }
+            match process::set_affinity(pid, cpus) {
+                Ok(()) => moved += 1,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("cannot move {} (PID {pid}): {e}", self.name)),
+            }
+        }
+        if moved == 0 {
+            return Err(format!("{} has exited", self.name));
+        }
+        let list = format_list(cpus);
+        Ok(format!(
+            "Moved {} ({moved} processes) to cores {list}",
+            self.name
+        ))
+    }
+
+    pub fn remove_rule(&self, path: &Path) -> Outcome {
+        let mut rules = Rules::load(path)?;
+        rules.remove(&self.app);
+        rules.save(path)?;
+        Ok(format!("Removed the rule for {}", self.app))
+    }
+}
+
+/// A message for the user: what was done, or why it failed.
+pub type Outcome = Result<String, String>;
+
+pub fn show(ui: &mut Ui, target: &Target, topology: &Topology) -> Option<Action> {
+    let mut action = None;
+    let title = match target.pid {
+        Some(pid) => format!("{} (PID {pid})", target.name),
+        None => target.name.clone(),
+    };
+    ui.label(RichText::new(title).strong());
+    if !target.controllable {
+        ui.weak("Belongs to another user or the system");
+        return None;
+    }
+    if let Some(rule) = &target.rule {
+        ui.weak(format!("Always runs on {}", label(&rule.cores)));
+    }
+    ui.separator();
+    for (scope, label) in [
+        (Scope::Always, "Always run on"),
+        (Scope::Once, "Move for now to"),
+    ] {
+        ui.menu_button(label, |ui| {
+            for (spec, label) in choices(topology) {
+                let button = ui.button(label);
+                if spec == "3dcache-nz" {
+                    // Beside the menu, so it does not cover the other choices.
+                    let mut tip = egui::Tooltip::for_enabled(&button).gap(12.0);
+                    tip.popup = tip.popup.align(egui::RectAlign::RIGHT_START);
+                    tip.show(|ui| explain_nz(ui, topology));
+                }
+                if button.clicked() {
+                    action = Some(Action::Lasso(scope, spec));
+                }
+            }
+            ui.separator();
+            if ui.button("Choose cores…").clicked() {
+                action = Some(Action::OpenPicker(scope));
+            }
+        });
+    }
+    if target.rule.is_some() {
+        ui.separator();
+        if ui.button("Remove rule").clicked() {
+            action = Some(Action::RemoveRule);
+        }
+    }
+    if action.is_some() {
+        ui.close();
+    }
+    action
+}
+
+/// Hover text for the 3D Cache - NZ choice.
+fn explain_nz(ui: &mut Ui, topology: &Topology) {
+    let (cache, nz) = (&topology.groups["3dcache"], &topology.groups["3dcache-nz"]);
+    let skipped: CpuSet = cache.difference(nz).copied().collect();
+    ui.set_max_width(340.0);
+    ui.strong("3D Cache - NZ (non-zero)");
+    ui.label(format!(
+        "Every 3D Cache core except the first one. The app runs on CPUs {} and stays off {}.",
+        format_list(nz),
+        format_list(&skipped)
+    ));
+    ui.add_space(4.0);
+    ui.strong("Why it exists");
+    ui.label(
+        "Some games have better 1% lows when kept off the first core, where Windows \
+         tends to run background work. Windows calls it CPU 0-1.",
+    );
+    ui.add_space(4.0);
+    ui.label(
+        "Linux usually spreads that work out, and the game gets one core less, so \
+         compare it with plain 3D Cache.",
+    );
+}
+
+/// Core groups as (spec, label), without different names for the same cores.
+fn choices(topology: &Topology) -> Vec<(String, String)> {
+    let mut seen: Vec<&CpuSet> = Vec::new();
+    let mut choices = Vec::new();
+    let others = topology.groups.keys().map(String::as_str);
+    let others = others.filter(|n| !["3dcache", "3dcache-nz", "freq", "all"].contains(n));
+    let first = ["3dcache", "3dcache-nz", "freq"];
+    for name in first.into_iter().chain(others).chain(["all"]) {
+        let Some(cpus) = topology.groups.get(name) else {
+            continue;
+        };
+        if seen.contains(&cpus) {
+            continue;
+        }
+        seen.push(cpus);
+        choices.push((
+            name.to_string(),
+            format!("{} ({})", label(name), format_list(cpus)),
+        ));
+    }
+    choices
+}
+
+/// The window for picking individual cores.
+pub struct Picker {
+    pub target: Target,
+    pub scope: Scope,
+    cores: CpuSet,
+}
+
+pub enum PickerResult {
+    Open,
+    Cancelled,
+    Chosen(String),
+}
+
+impl Picker {
+    pub fn new(target: Target, scope: Scope, topology: &Topology) -> Self {
+        // Start from the current cores, or from none if it is not restricted.
+        let cores = target
+            .cores
+            .clone()
+            .filter(|c| *c != topology.online)
+            .unwrap_or_default();
+        Self {
+            target,
+            scope,
+            cores,
+        }
+    }
+
+    pub fn show(&mut self, ctx: &egui::Context, groups: &[(String, Vec<usize>)]) -> PickerResult {
+        let mut result = PickerResult::Open;
+        let mut open = true;
+        let title = match self.scope {
+            Scope::Always => format!("Always run {} on", self.target.app),
+            Scope::Once => format!("Move {} for now to", self.target.app),
+        };
+        egui::Window::new(title)
+            .id(egui::Id::unique("core-picker"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .pivot(egui::Align2::CENTER_CENTER)
+            .default_pos(ctx.content_rect().center())
+            .show(ctx, |ui| {
+                for (name, cpus) in groups {
+                    if !name.is_empty() {
+                        ui.label(name);
+                    }
+                    egui::Grid::new(cpus).show(ui, |ui| {
+                        for (i, cpu) in cpus.iter().enumerate() {
+                            let mut on = self.cores.contains(cpu);
+                            if ui.checkbox(&mut on, cpu.to_string()).changed() {
+                                if on {
+                                    self.cores.insert(*cpu);
+                                } else {
+                                    self.cores.remove(cpu);
+                                }
+                            }
+                            if i % 8 == 7 {
+                                ui.end_row();
+                            }
+                        }
+                    });
+                    ui.add_space(6.0);
+                }
+                ui.horizontal(|ui| {
+                    let apply = egui::Button::new("Apply");
+                    if ui.add_enabled(!self.cores.is_empty(), apply).clicked() {
+                        result = PickerResult::Chosen(format_list(&self.cores));
+                    }
+                    if ui.button("Cancel").clicked() {
+                        result = PickerResult::Cancelled;
+                    }
+                });
+            });
+        if !open {
+            result = PickerResult::Cancelled;
+        }
+        result
+    }
+}
