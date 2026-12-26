@@ -6,6 +6,7 @@ mod gui;
 mod lasso_menu;
 mod process;
 mod rules;
+mod rules_view;
 mod stats;
 mod topology;
 

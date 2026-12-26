@@ -5,6 +5,8 @@ use crate::config_menu::ConfigMenu;
 use crate::cpu_defaults::CpuDefaults;
 use crate::daemon;
 use crate::lasso_menu::{self, Action, Outcome, Picker, PickerResult, Target};
+use crate::rules::{Rule, Rules};
+use crate::rules_view;
 use crate::stats::{self, AppGroup, Sampler, SortKey};
 use crate::topology::{self, CpuSet, Topology};
 use eframe::egui::{self, Align, Direction, Layout, Rect, RichText, Sense, Ui, vec2};
@@ -17,6 +19,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const REFRESH: Duration = Duration::from_secs(1);
+
+#[derive(Clone, Copy, PartialEq)]
+enum Tab {
+    Running,
+    Saved,
+}
 
 struct App {
     topology: Arc<Topology>,
@@ -35,6 +43,10 @@ struct App {
     ascending: bool,
     watcher: Arc<Watcher>,
     rules_path: PathBuf,
+    /// The saved rules as last read, or why they cannot be read.
+    rules: Result<Rules, String>,
+    tab: Tab,
+    search: String,
     /// The process whose right-click menu was opened last.
     target: Option<Target>,
     picker: Option<Picker>,
@@ -93,7 +105,10 @@ impl App {
             sort_key: SortKey::Load,
             ascending: false,
             watcher,
+            rules: Rules::load(&rules_path),
             rules_path,
+            tab: Tab::Running,
+            search: String::new(),
             target: None,
             picker: None,
             config_menu: ConfigMenu::default(),
@@ -115,6 +130,17 @@ impl App {
         self.history.push(self.sampled, usage);
         self.apps = stats::group(std::mem::take(&mut self.sampler.processes));
         self.sort();
+        self.reload_rules();
+    }
+
+    /// The file may also be changed by commands or by hand.
+    fn reload_rules(&mut self) {
+        self.rules = Rules::load(&self.rules_path);
+    }
+
+    fn finish(&mut self, outcome: Outcome) {
+        self.outcome = Some(outcome);
+        self.reload_rules();
     }
 
     fn sort(&mut self) {
@@ -202,19 +228,83 @@ impl App {
         }
     }
 
-    fn process_table(&mut self, ui: &mut Ui) {
+    /// The two tabs with the search box they share, and a line for messages.
+    fn tabs(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
-            let processes: usize = self.apps.iter().map(|a| a.processes.len()).sum();
-            ui.heading("Running apps");
-            ui.weak(format!("{} ({processes} processes)", self.apps.len()));
+            let rules = self.rules.as_ref().map_or(0, |r| r.rules.len());
+            for (tab, title) in [
+                (Tab::Running, format!("Running apps ({})", self.apps.len())),
+                (Tab::Saved, format!("Saved rules ({rules})")),
+            ] {
+                let title = RichText::new(title).size(16.0);
+                ui.selectable_value(&mut self.tab, tab, title);
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                match &self.outcome {
-                    None => ui.weak("Right-click an app to lasso it"),
-                    Some(Ok(done)) => ui.label(done),
-                    Some(Err(e)) => ui.colored_label(ui.visuals().error_fg_color, e),
+                let find = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::F);
+                let find = ui.input_mut(|i| i.consume_shortcut(&find));
+                let hint = match self.tab {
+                    Tab::Running => "Search name or PID",
+                    Tab::Saved => "Search app or cores",
                 };
+                let clear = egui::Button::new("Clear");
+                if ui.add_enabled(!self.search.is_empty(), clear).clicked() {
+                    self.search.clear();
+                }
+                let search = egui::TextEdit::singleline(&mut self.search)
+                    .hint_text(hint)
+                    .desired_width(170.0);
+                let search = ui.add(search);
+                if find {
+                    search.request_focus();
+                }
+                // Escape also takes the focus away from the box.
+                if search.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    self.search.clear();
+                }
             });
         });
+        match (&self.outcome, self.tab) {
+            (Some(Ok(done)), _) => ui.label(done),
+            (Some(Err(e)), _) => ui.colored_label(ui.visuals().error_fg_color, e),
+            (None, Tab::Running) => ui.weak("Right-click an app to lasso it"),
+            (None, Tab::Saved) => ui.weak("Click an app's cores to change them"),
+        };
+    }
+
+    fn rules_table(&mut self, ui: &mut Ui) {
+        let rules = match &self.rules {
+            Ok(rules) => &rules.rules,
+            Err(e) => {
+                let color = ui.visuals().error_fg_color;
+                ui.colored_label(color, format!("Cannot read the saved rules: {e}"));
+                return;
+            }
+        };
+        if rules.is_empty() {
+            ui.label(
+                "No rules yet. Right-click an app under Running apps, or add some from \
+                 Rules > Starter rules.",
+            );
+            return;
+        }
+        let mut shown: Vec<&Rule> = rules.iter().filter(|r| r.found_by(&self.search)).collect();
+        shown.sort_by_key(|r| r.app.to_lowercase());
+        if shown.is_empty() {
+            no_match(ui, &self.search);
+            return;
+        }
+        let games = self.usable_cpu().map(|c| c.games);
+        let change = rules_view::show(ui, &shown, &self.apps, &self.topology, games);
+        if let Some((target, action)) = change {
+            self.act(target, action);
+        }
+    }
+
+    fn process_table(&mut self, ui: &mut Ui) {
+        if !self.apps.iter().any(|a| a.found_by(&self.search)) {
+            no_match(ui, &self.search);
+            return;
+        }
         let mut action = None;
         let games = self.usable_cpu().map(|c| c.games);
         let row_ctx = &ui.ctx().clone();
@@ -248,7 +338,7 @@ impl App {
             .body(|body| {
                 // Each app, followed by its processes if it is expanded.
                 let mut rows = Vec::new();
-                for app in &self.apps {
+                for app in self.apps.iter().filter(|a| a.found_by(&self.search)) {
                     rows.push((app, None));
                     if app.processes.len() > 1 && self.expanded.contains(&app.name) {
                         rows.extend(app.processes.iter().map(|p| (app, Some(p))));
@@ -325,12 +415,12 @@ impl App {
         match action {
             Action::Lasso(scope, cores) => {
                 let outcome = target.apply(scope, &cores, &self.rules_path, &self.topology);
-                self.outcome = Some(outcome);
+                self.finish(outcome);
             }
             Action::OpenPicker(scope) => {
                 self.picker = Some(Picker::new(target, scope, &self.topology));
             }
-            Action::RemoveRule => self.outcome = Some(target.remove_rule(&self.rules_path)),
+            Action::RemoveRule => self.finish(target.remove_rule(&self.rules_path)),
         }
     }
 
@@ -349,6 +439,10 @@ impl App {
         }
         self.picker = None;
     }
+}
+
+fn no_match(ui: &mut Ui, search: &str) {
+    ui.label(format!("Nothing matches \"{}\"", search.trim()));
 }
 
 const TRIANGLE: f32 = 8.0;
@@ -385,13 +479,17 @@ impl eframe::App for App {
             let groups = self.core_groups();
             charts::show(ui, &self.history, &groups, &self.sampler.core_load);
             ui.add_space(10.0);
-            self.process_table(ui);
+            self.tabs(ui);
+            match self.tab {
+                Tab::Running => self.process_table(ui),
+                Tab::Saved => self.rules_table(ui),
+            }
         });
         let ctx = ui.ctx().clone();
         self.core_picker(&ctx);
         let config = &mut self.config_menu;
         if let Some(outcome) = config.update(&ctx, &self.rules_path, &self.topology) {
-            self.outcome = Some(outcome);
+            self.finish(outcome);
         }
     }
 }
