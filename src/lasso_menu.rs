@@ -1,11 +1,13 @@
 //! Lassoing a process from the window: the right-click menu and core picker.
 
+use crate::charts::CoreGroup;
 use crate::moved;
 use crate::priority::Priority;
 use crate::process;
 use crate::rules::{Rule, Rules};
+use crate::theme;
 use crate::topology::{CpuSet, Topology, format_list, label};
-use eframe::egui::{self, RichText, Ui};
+use eframe::egui::{self, RichText, Ui, vec2};
 use std::path::Path;
 
 /// The app or process that was right-clicked. Kept separately from the table, whose
@@ -202,13 +204,20 @@ pub fn show(
         Some(pid) => format!("{} (PID {pid})", target.name),
         None => target.name.clone(),
     };
-    ui.label(RichText::new(title).strong());
+    theme::roomy_menu(ui);
+    theme::menu_text(ui, theme::bold(title));
     if !target.controllable {
-        ui.weak("Belongs to another user or the system");
+        theme::menu_text(
+            ui,
+            RichText::new("Belongs to another user or the system").weak(),
+        );
         return None;
     }
     if let Some(rule) = &target.rule {
-        ui.weak(format!("Rule: {}", rule.summary()));
+        theme::menu_text(
+            ui,
+            RichText::new(format!("Rule: {}", rule.summary())).weak(),
+        );
     }
     ui.separator();
     for (scope, label) in [
@@ -242,6 +251,7 @@ pub fn show(
 }
 
 pub fn priority_choices(ui: &mut Ui, current: Option<Priority>) -> Option<Action> {
+    theme::roomy_menu(ui);
     let mut action = None;
     for (priority, hint) in [
         (
@@ -271,9 +281,13 @@ pub fn core_choices(
     games: Option<&str>,
     scope: Scope,
 ) -> Option<Action> {
+    theme::roomy_menu(ui);
     let mut action = None;
     for (spec, label) in choices(topology) {
-        let mut button = egui::Button::new(label);
+        let mut button = match theme::palette(ui).group(&spec) {
+            Some(color) => egui::Button::new((theme::dot(color), label)),
+            None => egui::Button::new(label),
+        };
         if games == Some(spec.as_str()) {
             button = button.shortcut_text("Best for games");
         }
@@ -303,7 +317,7 @@ pub fn core_choices(
 }
 
 fn explain_cache(ui: &mut Ui) {
-    ui.strong("3D Cache");
+    ui.label(theme::bold("3D Cache"));
     ui.label(
         "The cores with the extra-large L3 cache. Most games run best here, because \
          they keep reusing more data than a normal cache can hold.",
@@ -311,7 +325,7 @@ fn explain_cache(ui: &mut Ui) {
 }
 
 fn explain_freq(ui: &mut Ui) {
-    ui.strong("Freq");
+    ui.label(theme::bold("Freq"));
     ui.label(
         "The cores that reach higher clock speeds but have a normal-sized cache. Good \
          for browsers, chat, recording and most other work, and for the few games that \
@@ -323,14 +337,14 @@ fn explain_freq(ui: &mut Ui) {
 fn explain_nz(ui: &mut Ui, topology: &Topology) {
     let (cache, nz) = (&topology.groups["3dcache"], &topology.groups["3dcache-nz"]);
     let skipped: CpuSet = cache.difference(nz).copied().collect();
-    ui.strong("3D Cache - NZ (non-zero)");
+    ui.label(theme::bold("3D Cache - NZ (non-zero)"));
     ui.label(format!(
         "Every 3D Cache core except the first one. The app runs on CPUs {} and stays off {}.",
         format_list(nz),
         format_list(&skipped)
     ));
     ui.add_space(4.0);
-    ui.strong("Why it exists");
+    ui.label(theme::bold("Why it exists"));
     ui.label(
         "Some games have better 1% lows when kept off the first core, where Windows \
          tends to run background work. Windows calls it CPU 0-1.",
@@ -393,7 +407,7 @@ impl Picker {
         }
     }
 
-    pub fn show(&mut self, ctx: &egui::Context, groups: &[(String, Vec<usize>)]) -> PickerResult {
+    pub fn show(&mut self, ctx: &egui::Context, groups: &[CoreGroup]) -> PickerResult {
         let mut result = PickerResult::Open;
         let mut open = true;
         let title = match self.scope {
@@ -408,29 +422,25 @@ impl Picker {
             .pivot(egui::Align2::CENTER_CENTER)
             .default_pos(ctx.content_rect().center())
             .show(ctx, |ui| {
-                for (name, cpus) in groups {
-                    if !name.is_empty() {
-                        ui.label(name);
-                    }
-                    egui::Grid::new(cpus).show(ui, |ui| {
-                        for (i, cpu) in cpus.iter().enumerate() {
-                            let mut on = self.cores.contains(cpu);
-                            if ui.checkbox(&mut on, cpu.to_string()).changed() {
-                                if on {
-                                    self.cores.insert(*cpu);
-                                } else {
-                                    self.cores.remove(cpu);
-                                }
-                            }
-                            if i % 8 == 7 {
-                                ui.end_row();
+                for group in groups {
+                    ui.horizontal(|ui| {
+                        ui.label(theme::bold(&group.title));
+                        let all = group.cpus.iter().all(|c| self.cores.contains(c));
+                        let toggle = if all { "Clear" } else { "Select all" };
+                        if ui.small_button(toggle).clicked() {
+                            for cpu in &group.cpus {
+                                match all {
+                                    true => self.cores.remove(cpu),
+                                    false => self.cores.insert(*cpu),
+                                };
                             }
                         }
                     });
-                    ui.add_space(6.0);
+                    core_tiles(ui, group, &mut self.cores);
+                    ui.add_space(8.0);
                 }
                 ui.horizontal(|ui| {
-                    let apply = egui::Button::new("Apply");
+                    let apply = theme::primary(ui, "Apply");
                     if ui.add_enabled(!self.cores.is_empty(), apply).clicked() {
                         result = PickerResult::Chosen(format_list(&self.cores));
                     }
@@ -444,4 +454,36 @@ impl Picker {
         }
         result
     }
+}
+
+/// A button for each core, filled in when it is selected.
+fn core_tiles(ui: &mut Ui, group: &CoreGroup, cores: &mut CpuSet) {
+    let colors = theme::palette(ui);
+    let color = group.spec.as_deref().and_then(|s| colors.group(s));
+    let fill = color.unwrap_or(colors.cache).gamma_multiply(0.45);
+    egui::Grid::new(&group.cpus)
+        .spacing(vec2(5.0, 5.0))
+        .show(ui, |ui| {
+            for (i, cpu) in group.cpus.iter().enumerate() {
+                let on = cores.contains(cpu);
+                let mut tile = egui::Button::new(cpu.to_string()).min_size(vec2(40.0, 30.0));
+                if on {
+                    tile = tile.fill(fill);
+                }
+                let tile = ui.add(tile);
+                tile.widget_info(|| {
+                    let name = format!("Core {cpu}");
+                    egui::WidgetInfo::selected(egui::Role::CheckBox, true, on, name)
+                });
+                if tile.clicked() {
+                    match on {
+                        true => cores.remove(cpu),
+                        false => cores.insert(*cpu),
+                    };
+                }
+                if i % 8 == 7 {
+                    ui.end_row();
+                }
+            }
+        });
 }

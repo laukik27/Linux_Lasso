@@ -30,8 +30,8 @@ Linux Lasso keeps apps on the CPU cores you choose, and applies that choice agai
 - **CPU priority:** give an app more CPU time when others want the same cores, or make it step back.
 - **One-off moves:** move a running app or a single process without saving anything.
 - **Automatic core groups:** 3D Cache, Freq and CCD groups are detected from your system, so you don't need to know the core numbers.
-- **Usage charts:** total CPU use over the last 60 seconds, and the load on each core.
-- **Grouped app list:** one row per app with its total CPU use, which expands to show each process. You can sort and search it.
+- **Usage charts:** total CPU use over the last 60 seconds, the load on each core, and how much memory is in use.
+- **Grouped app list:** one row per app with its total CPU and memory use, which expands to show each process. You can sort and search it.
 - **Starter rules:** suggested rules for game launchers and everyday apps on supported CPUs.
 - **Import and export:** back up your rules or copy them to another PC.
 - **Background service:** applies your rules without the window open.
@@ -41,7 +41,7 @@ Linux Lasso keeps apps on the CPU cores you choose, and applies that choice agai
 - Linux with systemd for the included background service and for CPU priority. Without systemd, you can start `linux-lasso daemon` another way, but most of the priority feature won't work.
 - [Rust](https://rustup.rs) 1.95 or newer and a C compiler such as `gcc`, to build it.
 - A Wayland or X11 desktop with OpenGL, for the window.
-- A desktop portal such as `xdg-desktop-portal`, for the import and export file dialogs. Most desktops include one.
+- A desktop portal such as `xdg-desktop-portal`, for the import and export file dialogs, and to follow the desktop's light or dark mode. Most desktops include one.
 
 It has only been tested on a Ryzen 9 9950X3D running Nobara with KDE Plasma. Other CPUs and distros may work, but nobody has confirmed it yet.
 
@@ -55,14 +55,21 @@ cd Linux_Lasso
 cargo build --release
 ```
 
-Install the program and its app menu entry for your user:
+Install the program, its icon and its app menu entry for your user:
 
 ```bash
 install -Dm755 target/release/linux-lasso ~/.local/bin/linux-lasso
+install -Dm644 contrib/linux-lasso.svg ~/.local/share/icons/hicolor/scalable/apps/linux-lasso.svg
 install -Dm644 contrib/linux-lasso.desktop ~/.local/share/applications/linux-lasso.desktop
 ```
 
 `~/.local/bin` must be on your `PATH`, or the app menu entry won't work.
+
+If the icon doesn't show up at first, log out and back in. On KDE Plasma, this does it without logging out:
+
+```bash
+dbus-send --session --type=signal /KIconLoader org.kde.KIconLoader.iconChanged int32:0
+```
 
 Then turn on the background service, so your rules apply from the moment you log in:
 
@@ -82,7 +89,9 @@ systemctl --user restart linux-lasso
 
 Open **Linux Lasso** from your app menu, or run `linux-lasso`.
 
-**Running apps** lists what is running now. Right-click an app to:
+The top of the window shows your CPU, its total use, the load on each core, and how much of your memory is in use. The dot beside **Rules active** shows whether the background service is applying your rules; point at it for details. Blue stands for 3D Cache cores and orange for Freq cores throughout the window.
+
+**Running apps** lists what is running now, and marks apps that have a rule. Point at an app's allowed cores to see their numbers, or at its memory percentage to see the amount. Click a column title to sort by it. Right-click an app to:
 
 - **Always run on** certain cores, which saves a rule for every process with that name
 - **Move for now to** certain cores, which lasts until the app closes
@@ -91,9 +100,13 @@ Open **Linux Lasso** from your app menu, or run `linux-lasso`.
 
 Click an app with several processes to expand it. Right-clicking one of those processes lets you move only that one.
 
-**Saved rules** lists every rule, including those for apps that aren't running. Click a rule's cores or priority to change them, or tick **Enforce** to keep the app on them.
+**Saved rules** lists every rule, including those for apps that aren't running. Click a rule's cores or priority to change them, tick **Enforce** to keep the app on its cores, or click the cross to remove the rule.
 
-The **Rules** button has the starter rules, import and export.
+The **Rules** button has the starter rules, import and export. The window uses your desktop's font.
+
+**Theme** switches between light and dark. **System**, the default, follows your desktop, also when you change it while the window is open. This needs a desktop portal that shares the setting, as those of KDE Plasma and GNOME do. Without one, the window is dark. Your choice is kept in `~/.config/linux-lasso/window.toml`.
+
+Icons come from your icon theme, and from Steam's own files for its games. Background programs without an icon show a small outline instead, and so does a game with a saved rule until it runs while the window is open.
 
 | Shortcut | Action |
 |---|---|
@@ -204,6 +217,12 @@ The watcher checks the weights every 3 seconds, because desktops such as KDE Pla
 
 Programs started by an app usually share its group, so they also share its priority. For example, High for a game started from Steam raises Steam as well. Low is more careful: if the app isn't the main one in its group, only that app is lowered, using `nice`.
 
+### Memory figures
+
+The RAM bar shows what is in use out of the memory Linux can use, which is a little less than what is installed. Files that Linux only keeps in memory to open them faster don't count as used.
+
+**Memory %** leaves out memory that processes share with each other, as it would otherwise be counted several times for apps such as browsers. The apps therefore add up to less than the RAM bar shows.
+
 ### Service and window
 
 The service and the window use the same watcher. Only one of them applies rules at a time, and the other takes over if it stops.
@@ -240,6 +259,7 @@ journalctl --user -u linux-lasso -f
 systemctl --user disable --now linux-lasso
 rm ~/.config/systemd/user/linux-lasso.service
 rm ~/.local/share/applications/linux-lasso.desktop
+rm ~/.local/share/icons/hicolor/scalable/apps/linux-lasso.svg
 rm ~/.local/bin/linux-lasso
 ```
 
@@ -263,10 +283,13 @@ cargo fmt
 | `src/topology.rs` | Detecting cores and groups |
 | `src/rules.rs` | Loading, saving, importing and exporting rules |
 | `src/cpu_defaults.rs` | Defaults and starter rules for known CPUs |
-| `src/stats.rs` | CPU use per core and per app |
+| `src/stats.rs` | CPU use per core and per app, and memory use |
 | `src/gui.rs` | Main window |
+| `src/appearance.rs` | Light and dark mode |
+| `src/icons.rs` | Finding and drawing app icons |
+| `src/theme.rs` | Colors, fonts and shared parts of the window's look |
 | `src/charts.rs`, `src/lasso_menu.rs`, `src/rules_view.rs`, `src/config_menu.rs` | Parts of the window |
-| `contrib/` | systemd service and app menu entry |
+| `contrib/` | systemd service, app menu entry and icon |
 
 Bug reports are welcome. Please include your CPU model, your distro and the output of `linux-lasso topology`.
 
