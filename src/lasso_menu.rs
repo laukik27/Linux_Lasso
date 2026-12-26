@@ -50,6 +50,19 @@ impl Target {
         Self::new(None, *own.unwrap_or(&pids[0]), name, rules_path)
     }
 
+    /// The app of a saved rule, which may not be running.
+    pub fn saved(rule: &Rule, topology: &Topology) -> Self {
+        Self {
+            pid: None,
+            name: rule.app.clone(),
+            app: rule.app.clone(),
+            names: vec![rule.app.clone()],
+            controllable: true,
+            cores: topology.resolve(&rule.cores).ok(),
+            rule: Some(rule.clone()),
+        }
+    }
+
     fn new(only: Option<i32>, pid: i32, name: &str, rules_path: &Path) -> Self {
         let mut names = process::names(pid);
         if names.is_empty() {
@@ -162,33 +175,7 @@ pub fn show(
         (Scope::Once, "Move for now to"),
     ] {
         ui.menu_button(label, |ui| {
-            for (spec, label) in choices(topology) {
-                let mut button = egui::Button::new(label);
-                if games == Some(spec.as_str()) {
-                    button = button.shortcut_text("Best for games");
-                }
-                let button = ui.add(button);
-                if ["3dcache", "3dcache-nz", "freq"].contains(&spec.as_str()) {
-                    // Beside the menu, so it does not cover the other choices.
-                    let mut tip = egui::Tooltip::for_enabled(&button).gap(12.0);
-                    tip.popup = tip.popup.align(egui::RectAlign::RIGHT_START);
-                    tip.show(|ui| {
-                        ui.set_max_width(340.0);
-                        match spec.as_str() {
-                            "3dcache" => explain_cache(ui),
-                            "freq" => explain_freq(ui),
-                            _ => explain_nz(ui, topology),
-                        }
-                    });
-                }
-                if button.clicked() {
-                    action = Some(Action::Lasso(scope, spec));
-                }
-            }
-            ui.separator();
-            if ui.button("Choose cores…").clicked() {
-                action = Some(Action::OpenPicker(scope));
-            }
+            action = action.take().or(core_choices(ui, topology, games, scope));
         });
     }
     if target.rule.is_some() {
@@ -199,6 +186,44 @@ pub fn show(
     }
     if action.is_some() {
         ui.close();
+    }
+    action
+}
+
+/// The core groups as menu entries, and one for choosing single cores.
+pub fn core_choices(
+    ui: &mut Ui,
+    topology: &Topology,
+    games: Option<&str>,
+    scope: Scope,
+) -> Option<Action> {
+    let mut action = None;
+    for (spec, label) in choices(topology) {
+        let mut button = egui::Button::new(label);
+        if games == Some(spec.as_str()) {
+            button = button.shortcut_text("Best for games");
+        }
+        let button = ui.add(button);
+        if ["3dcache", "3dcache-nz", "freq"].contains(&spec.as_str()) {
+            // Beside the menu, so it does not cover the other choices.
+            let mut tip = egui::Tooltip::for_enabled(&button).gap(12.0);
+            tip.popup = tip.popup.align(egui::RectAlign::RIGHT_START);
+            tip.show(|ui| {
+                ui.set_max_width(340.0);
+                match spec.as_str() {
+                    "3dcache" => explain_cache(ui),
+                    "freq" => explain_freq(ui),
+                    _ => explain_nz(ui, topology),
+                }
+            });
+        }
+        if button.clicked() {
+            action = Some(Action::Lasso(scope, spec));
+        }
+    }
+    ui.separator();
+    if ui.button("Choose cores…").clicked() {
+        action = Some(Action::OpenPicker(scope));
     }
     action
 }
