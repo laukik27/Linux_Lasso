@@ -38,51 +38,98 @@ Linux Lasso keeps apps on the CPU cores you choose, and applies that choice agai
 
 ## Requirements
 
-- Linux with systemd for the included background service and for CPU priority. Without systemd, you can start `linux-lasso daemon` another way, but most of the priority feature won't work.
-- [Rust](https://rustup.rs) 1.95 or newer and a C compiler such as `gcc`, to build it.
+- A 64-bit Linux distro with glibc 2.35 or newer for the packages, such as Ubuntu 22.04, Debian 12 or anything more recent.
+- systemd, for the included background service and for CPU priority. Without systemd, you can [build it yourself](#from-source) and start `linux-lasso daemon` another way, but most of the priority feature won't work.
 - A Wayland or X11 desktop with OpenGL, for the window.
 - A desktop portal such as `xdg-desktop-portal`, for the import and export file dialogs, and to follow the desktop's light or dark mode. Most desktops include one.
 
-It has only been tested on a Ryzen 9 9950X3D running Nobara with KDE Plasma. Other CPUs and distros may work, but nobody has confirmed it yet.
+It has only been used on a Ryzen 9 9950X3D running Nobara with KDE Plasma. The packages have been test-installed on Fedora 44, openSUSE Tumbleweed, Debian 12, and Ubuntu 22.04 and 24.04, but nobody has confirmed how well it works on other CPUs and desktops yet.
 
 ## Installation
 
-There are no ready-made packages yet, so you build it from source:
+### 1. Download the package
+
+Get the file for your distro from the [latest release](https://github.com/laukik27/Linux_Lasso/releases/latest):
+
+| Distro | File |
+|---|---|
+| Fedora, Nobara, openSUSE | `linux-lasso-<version>.x86_64.rpm` |
+| Debian, Ubuntu, Mint, Pop!_OS | `linux-lasso_<version>_amd64.deb` |
+| Arch and others | None yet, so install it [from source](#from-source) |
+
+### 2. Install it
+
+Open a terminal in the folder you downloaded it to, and run the line for your distro:
+
+```bash
+sudo dnf install ./linux-lasso-*.rpm                          # Fedora, Nobara
+sudo zypper install --allow-unsigned-rpm ./linux-lasso-*.rpm  # openSUSE
+sudo apt install ./linux-lasso_*.deb                          # Debian, Ubuntu, Mint, Pop!_OS
+```
+
+If you have an older copy that you installed by hand, [remove that first](#if-you-installed-an-earlier-version-by-hand).
+
+### 3. Start it
+
+Open **Linux Lasso** from your app menu. The background service, which applies your rules without the window, starts by itself from your next login on. To start it right away:
+
+```bash
+systemctl --user daemon-reload
+systemctl --user start linux-lasso
+```
+
+The service is on for every user of the PC, and does nothing until you make a rule. To turn it off for yourself, run `systemctl --user mask --now linux-lasso`.
+
+### Updating
+
+Download the newer package and install it the same way. Your rules are kept.
+
+### From source
+
+This works on any distro, including Arch. You need `make`, [Rust](https://rustup.rs) 1.95 or newer and a C compiler such as `gcc`.
 
 ```bash
 git clone https://github.com/laukik27/Linux_Lasso.git
 cd Linux_Lasso
-cargo build --release
+make
+sudo make install
 ```
 
-Install the program, its icon and its app menu entry for your user:
+That installs it in `/usr/local` for all users. To install it only for yourself, without root, use this as the last step instead:
 
 ```bash
-install -Dm755 target/release/linux-lasso ~/.local/bin/linux-lasso
-install -Dm644 contrib/linux-lasso.svg ~/.local/share/icons/hicolor/scalable/apps/linux-lasso.svg
-install -Dm644 contrib/linux-lasso.desktop ~/.local/share/applications/linux-lasso.desktop
+make install PREFIX=~/.local
 ```
 
-`~/.local/bin` must be on your `PATH`, or the app menu entry won't work.
+`~/.local/bin` must then be on your `PATH`, or the app menu entry won't work.
 
-If the icon doesn't show up at first, log out and back in. On KDE Plasma, this does it without logging out:
-
-```bash
-dbus-send --session --type=signal /KIconLoader org.kde.KIconLoader.iconChanged int32:0
-```
-
-Then turn on the background service, so your rules apply from the moment you log in:
+Either way, turn on the background service, so your rules apply from the moment you log in:
 
 ```bash
-install -Dm644 contrib/linux-lasso.service ~/.config/systemd/user/linux-lasso.service
 systemctl --user daemon-reload
 systemctl --user enable --now linux-lasso
 ```
 
-To update later, run `git pull`, then build and install the program again, and restart the service:
+To update later, run `git pull`, then `make` and the same install command again, and restart the service with `systemctl --user restart linux-lasso`.
+
+### If you installed an earlier version by hand
+
+Versions before the packages were copied into your home folder. Remove that copy first, as it would be used instead of the new one. Your rules are kept.
 
 ```bash
-systemctl --user restart linux-lasso
+systemctl --user disable --now linux-lasso
+rm -f ~/.config/systemd/user/linux-lasso.service
+rm -f ~/.local/bin/linux-lasso
+rm -f ~/.local/share/applications/linux-lasso.desktop
+rm -f ~/.local/share/icons/hicolor/scalable/apps/linux-lasso.svg
+```
+
+### If the icon is missing
+
+Log out and back in. On KDE Plasma, this does it without logging out:
+
+```bash
+dbus-send --session --type=signal /KIconLoader org.kde.KIconLoader.iconChanged int32:0
 ```
 
 ## Using the window
@@ -255,12 +302,19 @@ journalctl --user -u linux-lasso -f
 
 ## Uninstalling
 
+Use the way that matches how you installed it:
+
+```bash
+sudo dnf remove linux-lasso       # Fedora, Nobara
+sudo zypper remove linux-lasso    # openSUSE
+sudo apt remove linux-lasso       # Debian, Ubuntu, Mint
+```
+
+If you installed it from source, turn the service off, and then run this in the source folder, with the same `PREFIX` as before:
+
 ```bash
 systemctl --user disable --now linux-lasso
-rm ~/.config/systemd/user/linux-lasso.service
-rm ~/.local/share/applications/linux-lasso.desktop
-rm ~/.local/share/icons/hicolor/scalable/apps/linux-lasso.svg
-rm ~/.local/bin/linux-lasso
+sudo make uninstall               # or: make uninstall PREFIX=~/.local
 ```
 
 Your rules stay in `~/.config/linux-lasso`. Delete that folder too if you don't want to keep them. Apps that are still running keep their current cores until you restart them.
@@ -268,10 +322,33 @@ Your rules stay in `~/.config/linux-lasso`. Delete that folder too if you don't 
 ## Development
 
 ```bash
-cargo test
-cargo clippy --all-targets -- -D warnings
 cargo fmt
+make check    # formatting, lints, tests, and the menu entry and app store files
 ```
+
+`make check` also needs `desktop-file-validate` and `appstreamcli`.
+
+### Building the packages
+
+```bash
+make packages
+```
+
+This puts the `.rpm` and `.deb` in `dist/`. It needs [Podman](https://podman.io), or Docker with `make packages CONTAINER=docker`, and downloads about 1 GB the first time. Building in a container with an older system is what makes the packages work on more distros than your own.
+
+### Publishing a release
+
+1. Set the new version in `Cargo.toml`, run `cargo build` to update `Cargo.lock`, and add the version to the `releases` in `contrib/io.github.laukik27.linux-lasso.metainfo.xml`.
+2. Merge that into `main`, then tag it there and push the tag:
+
+   ```bash
+   git tag v0.1.0
+   git push origin v0.1.0
+   ```
+
+3. GitHub builds both packages and attaches them to a draft release, which takes a few minutes. Look it over on the [Releases page](https://github.com/laukik27/Linux_Lasso/releases), and publish it.
+
+### Files
 
 | File | Purpose |
 |---|---|
@@ -289,7 +366,9 @@ cargo fmt
 | `src/icons.rs` | Finding and drawing app icons |
 | `src/theme.rs` | Colors, fonts and shared parts of the window's look |
 | `src/charts.rs`, `src/lasso_menu.rs`, `src/rules_view.rs`, `src/config_menu.rs` | Parts of the window |
-| `contrib/` | systemd service, app menu entry and icon |
+| `contrib/` | systemd service, app menu entry, icon and app store description |
+| `packaging/`, `Makefile` | Packages and installation |
+| `.github/workflows/` | Building the packages for a release |
 
 Bug reports are welcome. Please include your CPU model, your distro and the output of `linux-lasso topology`.
 

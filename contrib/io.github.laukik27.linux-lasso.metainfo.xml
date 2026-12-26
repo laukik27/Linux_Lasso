@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.laukik27.linux-lasso</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <name>Linux Lasso</name>
+  <summary>Keep apps on the CPU cores you choose</summary>
+  <description>
+    <p>
+      Linux Lasso keeps apps on the CPU cores you choose, and applies that choice again every
+      time they start. It was made with AMD Ryzen X3D CPUs in mind, where games usually run best
+      on the cores with 3D V-Cache.
+    </p>
+    <ul>
+      <li>Rules for the cores and CPU priority of an app, including Windows games</li>
+      <li>CPU use per core, and CPU and memory use per app</li>
+      <li>A background service that applies your rules without the window open</li>
+    </ul>
+  </description>
+  <launchable type="desktop-id">linux-lasso.desktop</launchable>
+  <icon type="stock">linux-lasso</icon>
+  <url type="homepage">https://github.com/laukik27/Linux_Lasso</url>
+  <url type="bugtracker">https://github.com/laukik27/Linux_Lasso/issues</url>
+  <categories>
+    <category>System</category>
+    <category>Monitor</category>
+  </categories>
+  <developer id="io.github.laukik27">
+    <name>Laukik</name>
+  </developer>
+  <provides>
+    <binary>linux-lasso</binary>
+  </provides>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="0.1.0" date="2026-12-26"/>
+  </releases>
+</component>
