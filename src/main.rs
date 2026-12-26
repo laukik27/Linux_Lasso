@@ -24,11 +24,11 @@ struct Cli {
 enum Command {
     /// Show this machine's cores and the group names you can use
     Topology,
-    /// Save a rule, e.g. `linux-lasso add game.exe vcache`
+    /// Save a rule, e.g. `linux-lasso add game.exe 3dcache`
     Add {
         /// Executable name, e.g. firefox or game.exe
         app: String,
-        /// Cores, ranges or groups, e.g. 0-7,16-23 or vcache
+        /// Cores, ranges or groups, e.g. 0-7,16-23 or 3dcache
         cores: String,
     },
     /// Delete the rule for an app

@@ -2,7 +2,7 @@
 
 use crate::process;
 use crate::rules::{Rule, Rules};
-use crate::topology::{CpuSet, Topology, format_list};
+use crate::topology::{CpuSet, Topology, format_list, label};
 use eframe::egui::{self, RichText, Ui};
 use std::path::Path;
 
@@ -102,7 +102,7 @@ pub fn show(ui: &mut Ui, target: &Target, topology: &Topology) -> Option<Action>
         return None;
     }
     if let Some(rule) = &target.rule {
-        ui.weak(format!("Always runs on {}", rule.cores));
+        ui.weak(format!("Always runs on {}", label(&rule.cores)));
     }
     ui.separator();
     for (scope, label) in [
@@ -111,7 +111,14 @@ pub fn show(ui: &mut Ui, target: &Target, topology: &Topology) -> Option<Action>
     ] {
         ui.menu_button(label, |ui| {
             for (spec, label) in choices(topology) {
-                if ui.button(label).clicked() {
+                let button = ui.button(label);
+                if spec == "3dcache-nz" {
+                    // Beside the menu, so it does not cover the other choices.
+                    let mut tip = egui::Tooltip::for_enabled(&button).gap(12.0);
+                    tip.popup = tip.popup.align(egui::RectAlign::RIGHT_START);
+                    tip.show(|ui| explain_nz(ui, topology));
+                }
+                if button.clicked() {
                     action = Some(Action::Lasso(scope, spec));
                 }
             }
@@ -133,13 +140,38 @@ pub fn show(ui: &mut Ui, target: &Target, topology: &Topology) -> Option<Action>
     action
 }
 
+/// Hover text for the 3D Cache - NZ choice.
+fn explain_nz(ui: &mut Ui, topology: &Topology) {
+    let (cache, nz) = (&topology.groups["3dcache"], &topology.groups["3dcache-nz"]);
+    let skipped: CpuSet = cache.difference(nz).copied().collect();
+    ui.set_max_width(340.0);
+    ui.strong("3D Cache - NZ (non-zero)");
+    ui.label(format!(
+        "Every 3D Cache core except the first one. The app runs on CPUs {} and stays off {}.",
+        format_list(nz),
+        format_list(&skipped)
+    ));
+    ui.add_space(4.0);
+    ui.strong("Why it exists");
+    ui.label(
+        "Some games have better 1% lows when kept off the first core, where Windows \
+         tends to run background work. Windows calls it CPU 0-1.",
+    );
+    ui.add_space(4.0);
+    ui.label(
+        "Linux usually spreads that work out, and the game gets one core less, so \
+         compare it with plain 3D Cache.",
+    );
+}
+
 /// Core groups as (spec, label), without different names for the same cores.
 fn choices(topology: &Topology) -> Vec<(String, String)> {
     let mut seen: Vec<&CpuSet> = Vec::new();
     let mut choices = Vec::new();
     let others = topology.groups.keys().map(String::as_str);
-    let others = others.filter(|n| !["vcache", "all"].contains(n));
-    for name in ["vcache"].into_iter().chain(others).chain(["all"]) {
+    let others = others.filter(|n| !["3dcache", "3dcache-nz", "freq", "all"].contains(n));
+    let first = ["3dcache", "3dcache-nz", "freq"];
+    for name in first.into_iter().chain(others).chain(["all"]) {
         let Some(cpus) = topology.groups.get(name) else {
             continue;
         };
@@ -147,14 +179,10 @@ fn choices(topology: &Topology) -> Vec<(String, String)> {
             continue;
         }
         seen.push(cpus);
-        let label = match name {
-            "vcache" => "V-Cache cores".to_string(),
-            "all" => "All cores".to_string(),
-            "pcores" => "P-cores".to_string(),
-            "ecores" => "E-cores".to_string(),
-            other => other.to_uppercase(),
-        };
-        choices.push((name.to_string(), format!("{label} ({})", format_list(cpus))));
+        choices.push((
+            name.to_string(),
+            format!("{} ({})", label(name), format_list(cpus)),
+        ));
     }
     choices
 }
@@ -205,7 +233,7 @@ impl Picker {
                     if !name.is_empty() {
                         ui.label(name);
                     }
-                    egui::Grid::new(name).show(ui, |ui| {
+                    egui::Grid::new(cpus).show(ui, |ui| {
                         for (i, cpu) in cpus.iter().enumerate() {
                             let mut on = self.cores.contains(cpu);
                             if ui.checkbox(&mut on, cpu.to_string()).changed() {
