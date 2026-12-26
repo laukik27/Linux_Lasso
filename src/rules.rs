@@ -1,5 +1,6 @@
 //! Saved rules, stored as TOML in the user's config directory.
 
+use crate::topology::label;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::{env, fs, io};
@@ -11,6 +12,15 @@ pub struct Rule {
     pub app: String,
     /// Core list as typed, so group names survive a move to other hardware.
     pub cores: String,
+}
+
+impl Rule {
+    /// Whether a search finds it, by part of its app or cores.
+    pub fn found_by(&self, search: &str) -> bool {
+        let search = search.trim().to_lowercase();
+        let texts = [&self.app, &self.cores, &label(&self.cores)];
+        texts.iter().any(|t| t.to_lowercase().contains(&search))
+    }
 }
 
 #[derive(Debug, Default, Deserialize, Serialize)]
@@ -173,6 +183,18 @@ mod tests {
             assert!(Rules::read_export(&file).is_err(), "{bad:?}");
         }
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn search_covers_app_and_cores() {
+        let rule = Rule {
+            app: "Game.exe".to_string(),
+            cores: "3dcache".to_string(),
+        };
+        for search in ["", "game", "3D Cache", "3dcache"] {
+            assert!(rule.found_by(search), "{search:?}");
+        }
+        assert!(!rule.found_by("freq"));
     }
 
     #[test]

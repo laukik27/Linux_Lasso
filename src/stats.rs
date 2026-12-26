@@ -4,6 +4,7 @@ use crate::process;
 use crate::topology::format_list;
 use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Instant;
 use std::{fs, io};
 
@@ -19,6 +20,8 @@ pub enum SortKey {
 pub struct ProcessRow {
     pub pid: i32,
     pub name: String,
+    /// Every name a rule could match it by.
+    pub names: Arc<Vec<String>>,
     /// Percent of the whole CPU, so 100 means every core is fully used.
     pub load: f32,
     /// Cores the process may run on.
@@ -35,7 +38,7 @@ struct Known {
     start: u64,
     comm: String,
     ticks: u64,
-    name: String,
+    names: Arc<Vec<String>>,
 }
 
 #[derive(Default)]
@@ -94,14 +97,15 @@ impl Sampler {
             let used = old
                 .as_ref()
                 .map_or(0, |k| stat.ticks.saturating_sub(k.ticks));
-            // The name is only looked up again when an exec has changed it.
-            let name = match old {
-                Some(k) if k.comm == stat.comm => k.name,
-                _ => process::display_name(&process::names(pid)).to_string(),
+            // Names are only looked up again when an exec has changed them.
+            let names = match old {
+                Some(k) if k.comm == stat.comm => k.names,
+                _ => Arc::new(process::names(pid)),
             };
             self.processes.push(ProcessRow {
                 pid,
-                name: name.clone(),
+                name: process::display_name(&names).to_string(),
+                names: names.clone(),
                 load: (100.0 * used as f64 / capacity) as f32,
                 cores: process::affinity(pid).map_or("?".to_string(), |c| format_list(&c)),
             });
@@ -111,7 +115,7 @@ impl Sampler {
                     start: stat.start,
                     comm: stat.comm,
                     ticks: stat.ticks,
-                    name,
+                    names,
                 },
             );
         }
@@ -127,6 +131,17 @@ pub struct AppGroup {
     /// Cores its processes may run on, or None if they differ.
     pub cores: Option<String>,
     pub processes: Vec<ProcessRow>,
+}
+
+impl AppGroup {
+    /// Whether a search finds it, by part of a name or by an exact PID.
+    pub fn found_by(&self, search: &str) -> bool {
+        let search = search.trim().to_lowercase();
+        self.processes.iter().any(|p| {
+            p.pid.to_string() == search
+                || p.names.iter().any(|n| n.to_lowercase().contains(&search))
+        })
+    }
 }
 
 pub fn group(rows: Vec<ProcessRow>) -> Vec<AppGroup> {
@@ -220,6 +235,7 @@ mod tests {
         ProcessRow {
             pid,
             name: name.to_string(),
+            names: Arc::new(vec![name.to_string()]),
             load,
             cores: String::new(),
         }
@@ -254,6 +270,19 @@ mod tests {
         let pids: Vec<_> = apps[0].processes.iter().map(|p| p.pid).collect();
         assert_eq!(pids, [3, 1]);
         assert_eq!(apps[1].cores.as_deref(), Some(""));
+    }
+
+    #[test]
+    fn search_covers_every_name_and_pid() {
+        let mut lutris = row(1234, "python3.14", 0.0);
+        lutris.names = Arc::new(vec!["python3.14".to_string(), "lutris".to_string()]);
+        let app = &group(vec![lutris])[0];
+        for search in ["", "LUT", " python ", "1234"] {
+            assert!(app.found_by(search), "{search:?}");
+        }
+        for search in ["brave", "123"] {
+            assert!(!app.found_by(search), "{search:?}");
+        }
     }
 
     #[test]
