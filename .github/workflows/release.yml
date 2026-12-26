@@ -1,0 +1,40 @@
+# Builds the packages for a version tag such as v0.1.0, and attaches them to a
+# draft release. Nobody sees it until it is published on the Releases page.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check that the tag matches the version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          if [ "$TAG" != "v$version" ]; then
+            echo "::error::The tag is $TAG, but Cargo.toml has version $version."
+            exit 1
+          fi
+
+      - name: Build the packages
+        run: make packages
+
+      - name: Create the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist
+          sha256sum ./*.rpm ./*.deb > SHA256SUMS
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
+            --title "Linux Lasso ${TAG#v}" --generate-notes \
+            ./*.rpm ./*.deb SHA256SUMS

@@ -1,0 +1,13 @@
+#!/bin/sh
+set -e
+if [ "$1" = configure ]; then
+    if [ -z "$2" ]; then
+        # First install: apply rules from the next login on, for every user.
+        systemctl --global enable --quiet linux-lasso.service || true
+    else
+        # Update: restart it where it is running. Users keep their own choice.
+        deb-systemd-invoke --user daemon-reload >/dev/null 2>&1 || true
+        deb-systemd-invoke --user try-restart linux-lasso.service >/dev/null 2>&1 || true
+    fi
+fi
+#DEBHELPER#

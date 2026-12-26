@@ -2,7 +2,7 @@
 Description=Linux Lasso: keep apps on their chosen CPU cores
 
 [Service]
-ExecStart=%h/.local/bin/linux-lasso daemon
+ExecStart=/usr/bin/linux-lasso daemon
 Restart=on-failure
 
 [Install]
