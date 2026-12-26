@@ -3,7 +3,7 @@
 use crate::daemon;
 use crate::lasso_menu::{self, Action, Outcome, Picker, PickerResult, Target};
 use crate::stats::{self, Sampler, SortKey};
-use crate::topology::Topology;
+use crate::topology::{self, CpuSet, Topology};
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, FontId, Layout, Rect, RichText, Sense, Ui, pos2,
     vec2,
@@ -146,14 +146,12 @@ impl App {
     /// Labelled sets of cores that share an L3 cache, or one unlabelled set.
     fn core_groups(&self) -> Vec<(String, Vec<usize>)> {
         if self.topology.l3.len() > 1 {
-            let vcache = self.topology.groups.get("vcache");
-            let label = |(i, (cpus, kib)): (usize, &(_, u64))| {
-                let cpus: &crate::topology::CpuSet = cpus;
-                let extra = match vcache {
-                    Some(v) if cpus.is_subset(v) => ", V-Cache",
-                    _ => "",
-                };
-                let name = format!("CCD{i} ({} MB L3{extra})", kib / 1024);
+            let groups = &self.topology.groups;
+            let label = |(i, (cpus, kib)): (usize, &(CpuSet, u64))| {
+                let within = |g: &str| groups.get(g).is_some_and(|g| cpus.is_subset(g));
+                let name = ["3dcache", "freq"].into_iter().find(|g| within(g));
+                let name = topology::label(name.unwrap_or(&format!("ccd{i}")));
+                let name = format!("{name} ({} MB L3)", kib / 1024);
                 (name, cpus.iter().copied().collect())
             };
             self.topology.l3.iter().enumerate().map(label).collect()
