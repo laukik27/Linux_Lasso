@@ -1,5 +1,6 @@
-//! Importing and exporting the saved rules from the window.
+//! The Rules menu: importing, exporting and adding starter rules.
 
+use crate::cpu_defaults::{self, CpuDefaults, Role, StarterRule};
 use crate::lasso_menu::Outcome;
 use crate::rules::Rules;
 use crate::topology::{Topology, label};
@@ -20,19 +21,42 @@ struct Prompt {
     rules: Rules,
 }
 
+/// The starter rules being offered, each with whether it is ticked.
+struct Starters {
+    cpu: &'static CpuDefaults,
+    rules: Vec<(StarterRule, bool)>,
+}
+
 #[derive(Default)]
 pub struct ConfigMenu {
     /// The open file dialog. It runs on its own thread so the window keeps
     /// updating, and sends None if it is cancelled.
     dialog: Option<(Job, Receiver<Option<PathBuf>>)>,
     prompt: Option<Prompt>,
+    starters: Option<Starters>,
 }
 
 impl ConfigMenu {
-    pub fn button(&mut self, ui: &mut Ui) {
-        let idle = self.dialog.is_none() && self.prompt.is_none();
+    /// `cpu` is given only if its defaults can be used.
+    pub fn button(&mut self, ui: &mut Ui, cpu: Option<&'static CpuDefaults>, rules_path: &Path) {
+        let idle = self.dialog.is_none() && self.prompt.is_none() && self.starters.is_none();
         ui.add_enabled_ui(idle, |ui| {
             ui.menu_button("Rules", |ui| {
+                let starters = ui.add_enabled(cpu.is_some(), egui::Button::new("Starter rules…"));
+                let starters = starters.on_disabled_hover_text(
+                    "Available on the Ryzen 9 7900X3D, 7950X3D, 9900X3D and 9950X3D",
+                );
+                if let (true, Some(cpu)) = (starters.clicked(), cpu) {
+                    let current = Rules::load(rules_path).unwrap_or_default();
+                    let rules = cpu_defaults::starter_rules(&current).into_iter();
+                    let rules = rules.map(|r| {
+                        let ticked = r.found && !r.has_rule;
+                        (r, ticked)
+                    });
+                    let rules = rules.collect();
+                    self.starters = Some(Starters { cpu, rules });
+                }
+                ui.separator();
                 if ui.button("Import…").clicked() {
                     self.open_dialog(ui.ctx(), Job::Import);
                 }
@@ -84,7 +108,8 @@ impl ConfigMenu {
                 return Some(outcome);
             }
         }
-        self.show_prompt(ctx, rules_path, topology)
+        self.show_starters(ctx, rules_path)
+            .or_else(|| self.show_prompt(ctx, rules_path, topology))
     }
 
     /// Ok means the import question is now open; Err carries a final outcome.
@@ -104,6 +129,60 @@ impl ConfigMenu {
                 ))
             })),
         }
+    }
+
+    fn show_starters(&mut self, ctx: &egui::Context, rules_path: &Path) -> Option<Outcome> {
+        let starters = self.starters.as_mut()?;
+        let cpu = starters.cpu;
+        let (mut add, mut cancelled, mut open) = (false, false, true);
+        egui::Window::new("Starter rules")
+            .id(egui::Id::unique("starter-rules"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .pivot(egui::Align2::CENTER_CENTER)
+            .default_pos(ctx.content_rect().center())
+            .show(ctx, |ui| {
+                ui.set_max_width(420.0);
+                egui::ScrollArea::vertical()
+                    .max_height(360.0)
+                    .show(ui, |ui| {
+                        for (role, title) in [
+                            (Role::Games, "Game launchers"),
+                            (Role::Background, "Everyday apps"),
+                        ] {
+                            ui.strong(format!("{title}: always on {}", label(cpu.cores(role))));
+                            ui.weak(match role {
+                                Role::Games => {
+                                    "Games start on the same cores as their launcher, so this \
+                                     covers them too, unless they have their own rule."
+                                }
+                                Role::Background => "Keeps them off the cores your games use.",
+                            });
+                            starter_list(ui, &mut starters.rules, role);
+                            ui.add_space(8.0);
+                        }
+                    });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    let any = starters.rules.iter().any(|(_, ticked)| *ticked);
+                    let button = egui::Button::new("Add ticked rules");
+                    add = ui.add_enabled(any, button).clicked();
+                    cancelled = ui.button("Cancel").clicked();
+                });
+            });
+        if add {
+            let starters = self.starters.take()?;
+            let chosen = starters.rules.iter().filter(|r| r.1).map(|r| &r.0);
+            let apps = chosen.clone().count();
+            let added = cpu_defaults::to_rules(chosen, cpu).import_into(rules_path, false);
+            let what = if apps == 1 { "app" } else { "apps" };
+            return Some(added.map(|()| format!("Added starter rules for {apps} {what}")));
+        }
+        if cancelled || !open {
+            self.starters = None;
+        }
+        None
     }
 
     fn show_prompt(
@@ -178,6 +257,24 @@ impl ConfigMenu {
         }
         None
     }
+}
+
+fn starter_list(ui: &mut Ui, rules: &mut [(StarterRule, bool)], role: Role) {
+    egui::Grid::new(("starter-rules", role == Role::Games))
+        .num_columns(2)
+        .min_col_width(180.0)
+        .show(ui, |ui| {
+            for (rule, ticked) in rules.iter_mut().filter(|r| r.0.role == role) {
+                let tick = egui::Checkbox::new(ticked, rule.name);
+                ui.add_enabled(!rule.has_rule, tick);
+                ui.weak(match (rule.has_rule, rule.found) {
+                    (true, _) => "You already have a rule",
+                    (false, true) => "",
+                    (false, false) => "Not found on this PC",
+                });
+                ui.end_row();
+            }
+        });
 }
 
 pub fn count(rules: usize) -> String {
