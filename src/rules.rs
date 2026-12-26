@@ -51,6 +51,56 @@ impl Rules {
         write().map_err(|e| format!("{}: {e}", path.display()))
     }
 
+    /// Reads a file made by `export`. Unlike `load`, it must exist and have rules.
+    pub fn read_export(file: &Path) -> Result<Self, String> {
+        let error = |e: &dyn std::fmt::Display| format!("cannot import {}: {e}", file.display());
+        let text = fs::read_to_string(file).map_err(|e| error(&e))?;
+        let read: Self = toml::from_str(&text)
+            .map_err(|e| error(&format!("not a valid rules file ({})", e.message())))?;
+        let mut rules = Self::default();
+        for rule in &read.rules {
+            let (app, cores) = (rule.app.trim(), rule.cores.trim());
+            if app.is_empty() || cores.is_empty() {
+                return Err(error(&"a rule has no app or no cores"));
+            }
+            rules.set(app, cores);
+        }
+        if rules.rules.is_empty() {
+            return Err(error(&"it contains no rules"));
+        }
+        Ok(rules)
+    }
+
+    /// Writes the rules to a file that `read_export` accepts.
+    pub fn export(&self, file: &Path) -> Result<(), String> {
+        if self.rules.is_empty() {
+            return Err("there are no rules to export".to_string());
+        }
+        let text = toml::to_string(self).map_err(|e| e.to_string())?;
+        fs::write(file, text).map_err(|e| format!("cannot write {}: {e}", file.display()))
+    }
+
+    /// Adds these rules to the ones saved at `path`, or replaces them all. The
+    /// previous file is kept next to it as `rules.toml.bak`.
+    pub fn import_into(self, path: &Path, replace: bool) -> Result<(), String> {
+        let rules = if replace {
+            self
+        } else {
+            let mut current = Self::load(path)?;
+            for rule in &self.rules {
+                current.set(&rule.app, &rule.cores);
+            }
+            current
+        };
+        let backup = path.with_extension("toml.bak");
+        match fs::copy(path, &backup) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                Err(format!("cannot back up to {}: {e}", backup.display()))
+            }
+            _ => rules.save(path),
+        }
+    }
+
     /// Adds a rule, replacing any existing one for the same app.
     pub fn set(&mut self, app: &str, cores: &str) {
         let rule = Rule {
@@ -88,6 +138,41 @@ mod tests {
         assert_eq!(r.rules[0].cores, "0-3");
         assert!(r.remove("GAME.EXE"));
         assert!(!r.remove("game.exe"));
+    }
+
+    #[test]
+    fn export_and_import() {
+        let dir = env::temp_dir().join(format!("linux-lasso-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (saved, file) = (dir.join("rules.toml"), dir.join("export.toml"));
+        let rules = |list: &[(&str, &str)]| {
+            let mut r = Rules::default();
+            list.iter().for_each(|(app, cores)| r.set(app, cores));
+            r
+        };
+
+        assert!(Rules::default().export(&file).is_err());
+        assert!(Rules::read_export(&file).is_err());
+        rules(&[("a", "freq"), ("b", "0-3")]).export(&file).unwrap();
+
+        let old = rules(&[("A", "3dcache"), ("c", "1")]);
+        old.save(&saved).unwrap();
+        let import = |replace| {
+            let read = Rules::read_export(&file).unwrap();
+            read.import_into(&saved, replace).unwrap();
+            Rules::load(&saved).unwrap().rules
+        };
+        let merged = rules(&[("a", "freq"), ("c", "1"), ("b", "0-3")]).rules;
+        assert_eq!(import(false), merged);
+        let backup = Rules::load(&dir.join("rules.toml.bak")).unwrap();
+        assert_eq!(backup.rules, old.rules);
+        assert_eq!(import(true), rules(&[("a", "freq"), ("b", "0-3")]).rules);
+
+        for bad in ["", "nonsense[", "[[rule]]\napp=' '\ncores='1'"] {
+            fs::write(&file, bad).unwrap();
+            assert!(Rules::read_export(&file).is_err(), "{bad:?}");
+        }
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

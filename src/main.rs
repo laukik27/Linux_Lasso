@@ -1,3 +1,5 @@
+mod charts;
+mod config_menu;
 mod daemon;
 mod gui;
 mod lasso_menu;
@@ -8,6 +10,7 @@ mod topology;
 
 use clap::{Parser, Subcommand};
 use rules::Rules;
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::AtomicBool;
 use topology::{Topology, format_list};
@@ -41,6 +44,20 @@ enum Command {
         target: String,
         /// Cores, ranges or groups
         cores: String,
+    },
+    /// Write the saved rules to a file, to back up or share
+    Export {
+        file: PathBuf,
+        /// Overwrite the file if it exists
+        #[arg(long)]
+        force: bool,
+    },
+    /// Add the rules from an exported file to the saved ones
+    Import {
+        file: PathBuf,
+        /// Remove all current rules first
+        #[arg(long)]
+        replace: bool,
     },
     /// Watch for apps and apply the saved rules
     Daemon,
@@ -91,6 +108,32 @@ fn run(command: Option<Command>) -> Result<(), String> {
         }
         Command::List => list(&Rules::load(&path)?)?,
         Command::Pin { target, cores } => pin(&target, &topology.resolve(&cores)?)?,
+        Command::Export { file, force } => {
+            if file.exists() && !force {
+                let file = file.display();
+                return Err(format!(
+                    "{file} already exists; use --force to overwrite it"
+                ));
+            }
+            let rules = Rules::load(&path)?;
+            rules.export(&file)?;
+            let total = config_menu::count(rules.rules.len());
+            println!("exported {total} to {}", file.display());
+        }
+        Command::Import { file, replace } => {
+            let rules = Rules::read_export(&file)?;
+            let total = config_menu::count(rules.rules.len());
+            for rule in &rules.rules {
+                if let Err(e) = topology.resolve(&rule.cores) {
+                    eprintln!(
+                        "warning: the rule for {} will not apply here: {e}",
+                        rule.app
+                    );
+                }
+            }
+            rules.import_into(&path, replace)?;
+            println!("imported {total}");
+        }
         Command::Daemon => daemon::run(&path, &topology, &AtomicBool::new(false))?,
     }
     Ok(())

@@ -6,15 +6,20 @@ use crate::topology::{CpuSet, Topology, format_list, label};
 use eframe::egui::{self, RichText, Ui};
 use std::path::Path;
 
-/// The process that was right-clicked. Kept separately from the table, whose
+/// The app or process that was right-clicked. Kept separately from the table, whose
 /// rows move while the menu is open.
 #[derive(Clone)]
 pub struct Target {
-    pub pid: i32,
+    /// The one process to act on, or None for every process of the app.
+    pub pid: Option<i32>,
+    /// Name it has in the table.
+    pub name: String,
     /// Name a rule is saved under.
     app: String,
     names: Vec<String>,
     controllable: bool,
+    /// Where the core picker takes its starting selection from.
+    cores: Option<CpuSet>,
     /// The saved rule that applies to it, if any.
     rule: Option<Rule>,
 }
@@ -23,7 +28,7 @@ pub struct Target {
 pub enum Scope {
     /// Save a rule, applied by the watcher now and at every launch.
     Always,
-    /// Move this one process, saving nothing.
+    /// Move what is running now, saving nothing.
     Once,
 }
 
@@ -34,7 +39,18 @@ pub enum Action {
 }
 
 impl Target {
-    pub fn new(pid: i32, name: &str, rules_path: &Path) -> Self {
+    pub fn process(pid: i32, name: &str, rules_path: &Path) -> Self {
+        Self::new(Some(pid), pid, name, rules_path)
+    }
+
+    /// `pids` are the app's processes, of which there must be at least one.
+    pub fn app(pids: &[i32], name: &str, rules_path: &Path) -> Self {
+        // Some may belong to other users; describe one that can be moved.
+        let own = pids.iter().find(|p| process::controllable(**p));
+        Self::new(None, *own.unwrap_or(&pids[0]), name, rules_path)
+    }
+
+    fn new(only: Option<i32>, pid: i32, name: &str, rules_path: &Path) -> Self {
         let mut names = process::names(pid);
         if names.is_empty() {
             names.push(name.to_string());
@@ -47,10 +63,12 @@ impl Target {
                 .find(|r| process::matches(&names, &r.app))
         });
         Self {
-            pid,
+            pid: only,
+            name: name.to_string(),
             app: rule.as_ref().map_or(name, |r| &r.app).to_string(),
             names,
             controllable: process::controllable(pid),
+            cores: process::affinity(pid).ok(),
             rule,
         }
     }
@@ -65,22 +83,46 @@ impl Target {
                 rules.save(path)?;
                 Ok(format!("{} will always run on cores {list}", self.app))
             }
-            Scope::Once => {
-                // The PID may have been reused since the menu was opened.
-                if !process::names(self.pid)
-                    .iter()
-                    .any(|n| self.names.contains(n))
-                {
-                    return Err(format!("{} has exited", self.app));
-                }
-                process::set_affinity(self.pid, &cpus)
-                    .map_err(|e| format!("cannot move {}: {e}", self.app))?;
-                Ok(format!(
-                    "Moved {} (PID {}) to cores {list}",
-                    self.app, self.pid
-                ))
+            Scope::Once => match self.pid {
+                Some(pid) => self.move_process(pid, &cpus),
+                None => self.move_app(&cpus),
+            },
+        }
+    }
+
+    fn move_process(&self, pid: i32, cpus: &CpuSet) -> Outcome {
+        // The PID may have been reused since the menu was opened.
+        let names = process::names(pid);
+        if !names.iter().any(|n| self.names.contains(n)) {
+            return Err(format!("{} has exited", self.name));
+        }
+        process::set_affinity(pid, cpus).map_err(|e| format!("cannot move {}: {e}", self.name))?;
+        let list = format_list(cpus);
+        Ok(format!("Moved {} (PID {pid}) to cores {list}", self.name))
+    }
+
+    /// Looks the processes up again, as they come and go while the menu is open.
+    fn move_app(&self, cpus: &CpuSet) -> Outcome {
+        let pids = process::controllable_pids().map_err(|e| format!("cannot read /proc: {e}"))?;
+        let mut moved = 0;
+        for pid in pids {
+            if process::display_name(&process::names(pid)) != self.name {
+                continue;
+            }
+            match process::set_affinity(pid, cpus) {
+                Ok(()) => moved += 1,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("cannot move {} (PID {pid}): {e}", self.name)),
             }
         }
+        if moved == 0 {
+            return Err(format!("{} has exited", self.name));
+        }
+        let list = format_list(cpus);
+        Ok(format!(
+            "Moved {} ({moved} processes) to cores {list}",
+            self.name
+        ))
     }
 
     pub fn remove_rule(&self, path: &Path) -> Outcome {
@@ -96,7 +138,11 @@ pub type Outcome = Result<String, String>;
 
 pub fn show(ui: &mut Ui, target: &Target, topology: &Topology) -> Option<Action> {
     let mut action = None;
-    ui.label(RichText::new(&target.app).strong());
+    let title = match target.pid {
+        Some(pid) => format!("{} (PID {pid})", target.name),
+        None => target.name.clone(),
+    };
+    ui.label(RichText::new(title).strong());
     if !target.controllable {
         ui.weak("Belongs to another user or the system");
         return None;
@@ -203,8 +249,9 @@ pub enum PickerResult {
 impl Picker {
     pub fn new(target: Target, scope: Scope, topology: &Topology) -> Self {
         // Start from the current cores, or from none if it is not restricted.
-        let cores = process::affinity(target.pid)
-            .ok()
+        let cores = target
+            .cores
+            .clone()
             .filter(|c| *c != topology.online)
             .unwrap_or_default();
         Self {

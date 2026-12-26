@@ -1,14 +1,14 @@
 //! The window: load per core on top, running processes below.
 
+use crate::charts::{self, History};
+use crate::config_menu::ConfigMenu;
 use crate::daemon;
 use crate::lasso_menu::{self, Action, Outcome, Picker, PickerResult, Target};
-use crate::stats::{self, Sampler, SortKey};
+use crate::stats::{self, AppGroup, Sampler, SortKey};
 use crate::topology::{self, CpuSet, Topology};
-use eframe::egui::{
-    self, Align, Align2, Color32, CornerRadius, FontId, Layout, Rect, RichText, Sense, Ui, pos2,
-    vec2,
-};
+use eframe::egui::{self, Align, Direction, Layout, Rect, RichText, Sense, Ui, vec2};
 use egui_extras::{Column, TableBuilder};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -16,11 +16,14 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const REFRESH: Duration = Duration::from_secs(1);
-const CHART_HEIGHT: f32 = 150.0;
 
 struct App {
     topology: Arc<Topology>,
     sampler: Sampler,
+    history: History,
+    apps: Vec<AppGroup>,
+    /// Names of the apps whose processes are shown.
+    expanded: HashSet<String>,
     sampled: Instant,
     sample_error: Option<String>,
     sort_key: SortKey,
@@ -30,6 +33,7 @@ struct App {
     /// The process whose right-click menu was opened last.
     target: Option<Target>,
     picker: Option<Picker>,
+    config_menu: ConfigMenu,
     /// Result of the last change, shown above the table.
     outcome: Option<Outcome>,
 }
@@ -73,6 +77,9 @@ impl App {
         let mut app = Self {
             topology,
             sampler: Sampler::default(),
+            history: History::default(),
+            apps: Vec::new(),
+            expanded: HashSet::new(),
             sampled: Instant::now(),
             sample_error: None,
             sort_key: SortKey::Load,
@@ -81,10 +88,12 @@ impl App {
             rules_path,
             target: None,
             picker: None,
+            config_menu: ConfigMenu::default(),
             outcome: None,
         };
         // Load needs two samples, so take both now rather than open on zeros.
         app.sample();
+        app.history = History::default();
         thread::sleep(Duration::from_millis(200));
         app.sample();
         app
@@ -93,11 +102,15 @@ impl App {
     fn sample(&mut self) {
         self.sample_error = self.sampler.sample().err().map(|e| e.to_string());
         self.sampled = Instant::now();
+        let loads = &self.sampler.core_load;
+        let usage = loads.values().sum::<f32>() / loads.len().max(1) as f32;
+        self.history.push(self.sampled, usage);
+        self.apps = stats::group(std::mem::take(&mut self.sampler.processes));
         self.sort();
     }
 
     fn sort(&mut self) {
-        stats::sort(&mut self.sampler.processes, self.sort_key, self.ascending);
+        stats::sort(&mut self.apps, self.sort_key, self.ascending);
     }
 
     fn sort_header(&mut self, ui: &mut Ui, label: &str, key: SortKey, hint: &str) {
@@ -105,7 +118,11 @@ impl App {
         let button = egui::Button::new(RichText::new(label).strong()).frame(false);
         let clicked = ui.add(button).on_hover_text(hint).clicked();
         if selected {
-            sort_arrow(ui, self.ascending);
+            let direction = match self.ascending {
+                true => Direction::BottomUp,
+                false => Direction::TopDown,
+            };
+            triangle(ui, direction);
         }
         if clicked {
             // A new column starts in its useful direction: A to Z, busiest first.
@@ -119,13 +136,13 @@ impl App {
         }
     }
 
-    fn summary(&self, ui: &mut Ui) {
+    fn summary(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
-            let loads = &self.sampler.core_load;
-            let average = loads.values().sum::<f32>() / loads.len().max(1) as f32;
-            ui.heading("Core load");
-            ui.weak(format!("{average:.0}% average"));
+            ui.heading("CPU usage");
+            ui.weak(format!("{:.0}%", self.history.latest()));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                self.config_menu.button(ui);
+                ui.separator();
                 if let Some(e) = &*self.watcher.error.lock().unwrap() {
                     ui.colored_label(ui.visuals().error_fg_color, format!("Watcher failed: {e}"));
                 } else if self.watcher.active.load(Ordering::Relaxed) {
@@ -163,88 +180,14 @@ impl App {
         }
     }
 
-    /// One bar per logical CPU, with cores that share an L3 cache side by side.
-    fn chart(&self, ui: &mut Ui) {
-        const AXIS: f32 = 40.0;
-        const LABELS: f32 = 18.0;
-        const GROUP_GAP: f32 = 20.0;
-
-        let groups = self.core_groups();
-        let dark = ui.visuals().dark_mode;
-        let pick =
-            |light, dark_rgb| Color32::from_hex(if dark { dark_rgb } else { light }).unwrap();
-        let bar_color = pick("#257de0", "#338ced");
-        let grid = pick("#e7e7e7", "#303030");
-        let ink = pick("#666666", "#9c9c9c");
-        let font = FontId::proportional(11.0);
-
-        let (area, _) =
-            ui.allocate_exact_size(vec2(ui.available_width(), CHART_HEIGHT), Sense::hover());
-        let plot = Rect::from_min_max(area.min + vec2(AXIS, LABELS), area.max - vec2(0.0, LABELS));
-        let painter = ui.painter_at(area);
-        for percent in [0, 50, 100] {
-            let y = plot.bottom() - plot.height() * percent as f32 / 100.0;
-            painter.hline(plot.x_range(), y, (1.0, grid));
-            let at = pos2(plot.left() - 6.0, y);
-            painter.text(
-                at,
-                Align2::RIGHT_CENTER,
-                format!("{percent}%"),
-                font.clone(),
-                ink,
-            );
-        }
-
-        let count: usize = groups.iter().map(|g| g.1.len()).sum();
-        let gaps = GROUP_GAP * (groups.len() - 1) as f32;
-        let slot = (plot.width() - gaps) / count.max(1) as f32;
-        let bar = (slot - 2.0).clamp(1.0, 24.0);
-        // Thin the core numbers out when there is no room for each.
-        let label_every = (18.0 / slot).ceil().max(1.0) as usize;
-
-        let mut left = plot.left();
-        for (name, cpus) in &groups {
-            let at = pos2(left, area.top());
-            painter.text(at, Align2::LEFT_TOP, name, font.clone(), ink);
-            for (i, cpu) in cpus.iter().enumerate() {
-                let x = left + slot * i as f32;
-                let center = x + slot / 2.0;
-                let load = self.sampler.core_load.get(cpu).copied().unwrap_or(0.0);
-                let height = plot.height() * load / 100.0;
-                let rect = Rect::from_min_max(
-                    pos2(center - bar / 2.0, plot.bottom() - height),
-                    pos2(center + bar / 2.0, plot.bottom()),
-                );
-                let radius = CornerRadius {
-                    nw: 4,
-                    ne: 4,
-                    sw: 0,
-                    se: 0,
-                };
-                // The whole column reacts to the pointer, not just the bar.
-                let column = Rect::from_x_y_ranges(x..=x + slot, plot.y_range());
-                let hover = ui.interact(column, ui.scope_id().with(("core", *cpu)), Sense::hover());
-                if hover.hovered() {
-                    painter.rect_filled(column, 0.0, grid);
-                }
-                painter.rect_filled(rect, radius, bar_color);
-                hover.on_hover_text(format!("Core {cpu}: {load:.0}%"));
-                if i % label_every == 0 {
-                    let at = pos2(center, area.bottom());
-                    painter.text(at, Align2::CENTER_BOTTOM, cpu, font.clone(), ink);
-                }
-            }
-            left += slot * cpus.len() as f32 + GROUP_GAP;
-        }
-    }
-
     fn process_table(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
-            ui.heading("Running processes");
-            ui.weak(self.sampler.processes.len().to_string());
+            let processes: usize = self.apps.iter().map(|a| a.processes.len()).sum();
+            ui.heading("Running apps");
+            ui.weak(format!("{} ({processes} processes)", self.apps.len()));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 match &self.outcome {
-                    None => ui.weak("Right-click a process to lasso it"),
+                    None => ui.weak("Right-click an app to lasso it"),
                     Some(Ok(done)) => ui.label(done),
                     Some(Err(e)) => ui.colored_label(ui.visuals().error_fg_color, e),
                 };
@@ -268,9 +211,10 @@ impl App {
                     ui.with_layout(right, |ui| ui.strong("PID"));
                 });
                 header.col(|ui| {
-                    let hint = "Sort by load. 100% is one core fully used.";
+                    let hint =
+                        "Sort by CPU use. 100% is the whole CPU, with every core fully used.";
                     ui.with_layout(right, |ui| {
-                        self.sort_header(ui, "Core load", SortKey::Load, hint);
+                        self.sort_header(ui, "CPU %", SortKey::Load, hint);
                     });
                 });
                 header.col(|ui| {
@@ -279,30 +223,68 @@ impl App {
                 });
             })
             .body(|body| {
-                let rows = &self.sampler.processes;
+                // Each app, followed by its processes if it is expanded.
+                let mut rows = Vec::new();
+                for app in &self.apps {
+                    rows.push((app, None));
+                    if app.processes.len() > 1 && self.expanded.contains(&app.name) {
+                        rows.extend(app.processes.iter().map(|p| (app, Some(p))));
+                    }
+                }
                 let target = &mut self.target;
+                let expanded = &mut self.expanded;
                 // Selectable text would take the clicks meant for the row.
                 let text = |s: &str| egui::Label::new(s).selectable(false);
                 body.rows(20.0, rows.len(), |mut row| {
-                    let p = &rows[row.index()];
+                    let (app, child) = rows[row.index()];
+                    let count = app.processes.len();
+                    // An app with one process is shown as just that process.
+                    let process = child.or((count == 1).then(|| &app.processes[0]));
+                    let pid = process.map(|p| p.pid);
                     let menu_open = egui::Popup::is_any_open(row_ctx);
-                    row.set_selected(menu_open && target.as_ref().is_some_and(|t| t.pid == p.pid));
+                    let is_target = |t: &Target| t.pid == pid && t.name == app.name;
+                    row.set_selected(menu_open && target.as_ref().is_some_and(is_target));
                     row.col(|ui| {
-                        ui.add(text(&p.name).truncate());
+                        if process.is_none() {
+                            let direction = match expanded.contains(&app.name) {
+                                true => Direction::TopDown,
+                                false => Direction::LeftToRight,
+                            };
+                            triangle(ui, direction);
+                            ui.add(text(&format!("{} ({count})", app.name)).truncate());
+                        } else {
+                            // Line names up with those that have a triangle.
+                            let indent = if child.is_some() { 2.0 } else { 1.0 };
+                            ui.add_space(indent * (TRIANGLE + ui.spacing().item_spacing.x));
+                            ui.add(text(&app.name).truncate());
+                        }
                     });
                     row.col(|ui| {
-                        ui.with_layout(right, |ui| ui.add(text(&p.pid.to_string())));
+                        let pid = pid.map_or(String::new(), |p| p.to_string());
+                        ui.with_layout(right, |ui| ui.add(text(&pid)));
                     });
                     row.col(|ui| {
-                        ui.with_layout(right, |ui| ui.add(text(&format!("{:.1}%", p.load))));
+                        let load = process.map_or(app.load, |p| p.load);
+                        ui.with_layout(right, |ui| ui.add(text(&format!("{load:.2}%"))));
                     });
                     row.col(|ui| {
+                        let cores = process.map(|p| p.cores.as_str());
+                        let cores = cores.or(app.cores.as_deref()).unwrap_or("Mixed");
                         ui.add_space(16.0);
-                        ui.add(text(&p.cores).truncate());
+                        ui.add(text(cores).truncate());
                     });
                     let response = row.response();
+                    if response.clicked() && process.is_none() && !expanded.remove(&app.name) {
+                        expanded.insert(app.name.clone());
+                    }
                     if response.secondary_clicked() {
-                        *target = Some(Target::new(p.pid, &p.name, &self.rules_path));
+                        *target = Some(match pid {
+                            Some(pid) => Target::process(pid, &app.name, &self.rules_path),
+                            None => {
+                                let pids: Vec<_> = app.processes.iter().map(|p| p.pid).collect();
+                                Target::app(&pids, &app.name, &self.rules_path)
+                            }
+                        });
                     }
                     response.context_menu(|ui| {
                         if let Some(target) = target {
@@ -346,17 +328,22 @@ impl App {
     }
 }
 
+const TRIANGLE: f32 = 8.0;
+
 /// Drawn as a shape because the bundled fonts do not reliably have arrows.
-fn sort_arrow(ui: &mut Ui, up: bool) {
-    let (rect, _) = ui.allocate_exact_size(vec2(8.0, 6.0), Sense::hover());
-    let points = if up {
-        vec![rect.left_bottom(), rect.center_top(), rect.right_bottom()]
-    } else {
-        vec![rect.left_top(), rect.right_top(), rect.center_bottom()]
+fn triangle(ui: &mut Ui, points_to: Direction) {
+    let (area, _) = ui.allocate_exact_size(vec2(TRIANGLE, TRIANGLE), Sense::hover());
+    let flat = Rect::from_center_size(area.center(), vec2(TRIANGLE, 6.0));
+    let tall = Rect::from_center_size(area.center(), vec2(6.0, TRIANGLE));
+    let points = match points_to {
+        Direction::BottomUp => [flat.left_bottom(), flat.center_top(), flat.right_bottom()],
+        Direction::TopDown => [flat.left_top(), flat.right_top(), flat.center_bottom()],
+        Direction::LeftToRight => [tall.left_top(), tall.right_center(), tall.left_bottom()],
+        Direction::RightToLeft => [tall.right_top(), tall.right_bottom(), tall.left_center()],
     };
     let color = ui.visuals().strong_text_color();
-    let arrow = egui::Shape::convex_polygon(points, color, egui::Stroke::NONE);
-    ui.painter().add(arrow);
+    let shape = egui::Shape::convex_polygon(points.to_vec(), color, egui::Stroke::NONE);
+    ui.painter().add(shape);
 }
 
 impl eframe::App for App {
@@ -372,10 +359,16 @@ impl eframe::App for App {
         egui::CentralPanel::default().show(ui, |ui| {
             self.summary(ui);
             ui.add_space(6.0);
-            self.chart(ui);
+            let groups = self.core_groups();
+            charts::show(ui, &self.history, &groups, &self.sampler.core_load);
             ui.add_space(10.0);
             self.process_table(ui);
         });
-        self.core_picker(&ui.ctx().clone());
+        let ctx = ui.ctx().clone();
+        self.core_picker(&ctx);
+        let config = &mut self.config_menu;
+        if let Some(outcome) = config.update(&ctx, &self.rules_path, &self.topology) {
+            self.outcome = Some(outcome);
+        }
     }
 }

@@ -19,7 +19,7 @@ pub enum SortKey {
 pub struct ProcessRow {
     pub pid: i32,
     pub name: String,
-    /// Percent of one core, so a multi-threaded app can exceed 100.
+    /// Percent of the whole CPU, so 100 means every core is fully used.
     pub load: f32,
     /// Cores the process may run on.
     pub cores: String,
@@ -71,6 +71,8 @@ impl Sampler {
             .replace(now)
             .map_or(1.0, |t| (now - t).as_secs_f64());
         let ticks_per_sec = unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as f64;
+        // What all cores together could have used since the last sample.
+        let capacity = elapsed * ticks_per_sec * self.cpus.len().max(1) as f64;
 
         let mut known = HashMap::with_capacity(self.known.len());
         self.processes.clear();
@@ -100,7 +102,7 @@ impl Sampler {
             self.processes.push(ProcessRow {
                 pid,
                 name: name.clone(),
-                load: (100.0 * used as f64 / ticks_per_sec / elapsed) as f32,
+                load: (100.0 * used as f64 / capacity) as f32,
                 cores: process::affinity(pid).map_or("?".to_string(), |c| format_list(&c)),
             });
             known.insert(
@@ -118,14 +120,51 @@ impl Sampler {
     }
 }
 
-pub fn sort(rows: &mut [ProcessRow], key: SortKey, ascending: bool) {
-    rows.sort_by_cached_key(|r| (r.name.to_lowercase(), r.pid));
-    // Stable sorts on top of that keep ties in name order in both directions.
+/// Processes with the same name, listed as one app.
+pub struct AppGroup {
+    pub name: String,
+    pub load: f32,
+    /// Cores its processes may run on, or None if they differ.
+    pub cores: Option<String>,
+    pub processes: Vec<ProcessRow>,
+}
+
+pub fn group(rows: Vec<ProcessRow>) -> Vec<AppGroup> {
+    let mut apps: HashMap<String, Vec<ProcessRow>> = HashMap::new();
+    for row in rows {
+        apps.entry(row.name.clone()).or_default().push(row);
+    }
+    let build = |(name, processes): (String, Vec<ProcessRow>)| {
+        let cores = &processes[0].cores;
+        let same = processes.iter().all(|p| p.cores == *cores);
+        AppGroup {
+            name,
+            load: processes.iter().map(|p| p.load).sum(),
+            cores: same.then(|| cores.clone()),
+            processes,
+        }
+    };
+    apps.into_iter().map(build).collect()
+}
+
+/// Sorts the apps, and the processes within each.
+pub fn sort(apps: &mut [AppGroup], key: SortKey, ascending: bool) {
+    // Sorting by load on top of name order keeps ties in name order.
+    apps.sort_by_cached_key(|a| (a.name.to_lowercase(), a.name.clone()));
+    for app in apps.iter_mut() {
+        app.processes.sort_by_key(|p| p.pid);
+    }
     let directed = |o: Ordering| if ascending { o } else { o.reverse() };
     match key {
         SortKey::Name if ascending => {}
-        SortKey::Name => rows.reverse(),
-        SortKey::Load => rows.sort_by(|a, b| directed(a.load.total_cmp(&b.load))),
+        SortKey::Name => apps.reverse(),
+        SortKey::Load => {
+            apps.sort_by(|a, b| directed(a.load.total_cmp(&b.load)));
+            for app in apps {
+                app.processes
+                    .sort_by(|a, b| directed(a.load.total_cmp(&b.load)));
+            }
+        }
     }
 }
 
@@ -188,15 +227,33 @@ mod tests {
 
     #[test]
     fn sorts_by_name_and_load_both_ways() {
-        let mut rows = vec![row(1, "Zed", 5.0), row(2, "bash", 0.0), row(3, "App", 0.0)];
+        let mut apps = group(vec![
+            row(1, "Zed", 5.0),
+            row(2, "bash", 0.0),
+            row(3, "App", 0.0),
+        ]);
         let mut order = |key, asc| {
-            sort(&mut rows, key, asc);
-            rows.iter().map(|r| r.pid).collect::<Vec<_>>()
+            sort(&mut apps, key, asc);
+            apps.iter().map(|a| a.name.clone()).collect::<Vec<_>>()
         };
-        assert_eq!(order(SortKey::Name, true), [3, 2, 1]);
-        assert_eq!(order(SortKey::Name, false), [1, 2, 3]);
-        assert_eq!(order(SortKey::Load, true), [3, 2, 1]);
-        assert_eq!(order(SortKey::Load, false), [1, 3, 2]);
+        assert_eq!(order(SortKey::Name, true), ["App", "bash", "Zed"]);
+        assert_eq!(order(SortKey::Name, false), ["Zed", "bash", "App"]);
+        assert_eq!(order(SortKey::Load, true), ["App", "bash", "Zed"]);
+        assert_eq!(order(SortKey::Load, false), ["Zed", "App", "bash"]);
+    }
+
+    #[test]
+    fn groups_processes_by_name() {
+        let mut other_cores = row(3, "brave", 4.0);
+        other_cores.cores = "0-3".to_string();
+        let rows = vec![row(1, "brave", 1.0), row(2, "game", 3.0), other_cores];
+        let mut apps = group(rows);
+        sort(&mut apps, SortKey::Load, false);
+        assert_eq!((apps[0].name.as_str(), apps[0].load), ("brave", 5.0));
+        assert_eq!(apps[0].cores, None);
+        let pids: Vec<_> = apps[0].processes.iter().map(|p| p.pid).collect();
+        assert_eq!(pids, [3, 1]);
+        assert_eq!(apps[1].cores.as_deref(), Some(""));
     }
 
     #[test]
