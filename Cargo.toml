@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2024"
 description = "Process Lasso, but for Linux: keep apps on the CPU cores you choose"
 license = "MIT"
+rust-version = "1.95"
+repository = "https://github.com/laukik27/Linux_Lasso"
+readme = "README.md"
 
 [[bin]]
 name = "linux-lasso"
@@ -13,13 +16,73 @@ path = "src/main.rs"
 clap = { version = "4", features = ["derive"] }
 eframe = { version = "0.38", default-features = false, features = ["accesskit", "default_fonts", "glow", "wayland", "x11"] }
 egui_extras = { version = "0.38", default-features = false }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 libc = "0.2"
+resvg = { version = "0.51", default-features = false }
 rfd = "0.18"
 serde = { version = "1", features = ["derive"] }
 toml = "0.9"
+zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
 
 [profile.release]
 lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# The window loads these libraries only when it opens, so the packaging tools
+# cannot find them by themselves.
+
+[package.metadata.deb]
+maintainer = "Laukik <laukik27@users.noreply.github.com>"
+section = "utils"
+priority = "optional"
+depends = "$auto, systemd, libegl1, libwayland-client0, libwayland-cursor0, libwayland-egl1, libxkbcommon0"
+recommends = "fontconfig, libx11-6, libx11-xcb1, libxcursor1, libxi6, libxkbcommon-x11-0, xdg-desktop-portal"
+extended-description = """\
+Keeps apps on the CPU cores you choose, and applies that choice again every
+time they start. Made with AMD Ryzen X3D CPUs in mind, where games usually run
+best on the cores with 3D V-Cache."""
+maintainer-scripts = "packaging/deb"
+assets = [
+    ["target/release/linux-lasso", "usr/bin/", "755"],
+    ["contrib/linux-lasso.service", "usr/lib/systemd/user/", "644"],
+    ["contrib/linux-lasso.desktop", "usr/share/applications/", "644"],
+    ["contrib/linux-lasso.svg", "usr/share/icons/hicolor/scalable/apps/", "644"],
+    ["contrib/io.github.laukik27.linux-lasso.metainfo.xml", "usr/share/metainfo/", "644"],
+    ["LICENSE", "usr/share/doc/linux-lasso/copyright", "644"],
+    ["README.md", "usr/share/doc/linux-lasso/", "644"],
+]
+
+[package.metadata.generate-rpm]
+summary = "Keep apps on the CPU cores you choose"
+url = "https://github.com/laukik27/Linux_Lasso"
+post_install_script = "packaging/rpm/post.sh"
+pre_uninstall_script = "packaging/rpm/preun.sh"
+assets = [
+    { source = "target/release/linux-lasso", dest = "/usr/bin/linux-lasso", mode = "755" },
+    { source = "contrib/linux-lasso.service", dest = "/usr/lib/systemd/user/linux-lasso.service", mode = "644" },
+    { source = "contrib/linux-lasso.desktop", dest = "/usr/share/applications/linux-lasso.desktop", mode = "644" },
+    { source = "contrib/linux-lasso.svg", dest = "/usr/share/icons/hicolor/scalable/apps/linux-lasso.svg", mode = "644" },
+    { source = "contrib/io.github.laukik27.linux-lasso.metainfo.xml", dest = "/usr/share/metainfo/io.github.laukik27.linux-lasso.metainfo.xml", mode = "644" },
+    { source = "LICENSE", dest = "/usr/share/licenses/linux-lasso/LICENSE", mode = "644", doc = false },
+    { source = "README.md", dest = "/usr/share/doc/linux-lasso/README.md", mode = "644", doc = true },
+]
+
+# By library rather than package, as distros name their packages differently.
+[package.metadata.generate-rpm.requires]
+systemd = "*"
+"libEGL.so.1()(64bit)" = "*"
+"libwayland-client.so.0()(64bit)" = "*"
+"libwayland-cursor.so.0()(64bit)" = "*"
+"libwayland-egl.so.1()(64bit)" = "*"
+"libxkbcommon.so.0()(64bit)" = "*"
+
+[package.metadata.generate-rpm.recommends]
+fontconfig = "*"
+xdg-desktop-portal = "*"
+"libX11.so.6()(64bit)" = "*"
+"libX11-xcb.so.1()(64bit)" = "*"
+"libXcursor.so.1()(64bit)" = "*"
+"libXi.so.6()(64bit)" = "*"
+"libxkbcommon-x11.so.0()(64bit)" = "*"

@@ -1,4 +1,5 @@
-//! CPU usage per core and per process, measured between two samples of /proc.
+//! CPU usage per core and per process, measured between two samples of /proc,
+//! and memory use.
 
 use crate::process;
 use crate::topology::format_list;
@@ -15,6 +16,7 @@ const PF_KTHREAD: u64 = 0x0020_0000;
 pub enum SortKey {
     Name,
     Load,
+    Memory,
 }
 
 pub struct ProcessRow {
@@ -24,8 +26,25 @@ pub struct ProcessRow {
     pub names: Arc<Vec<String>>,
     /// Percent of the whole CPU, so 100 means every core is fully used.
     pub load: f32,
+    /// Bytes of memory that only this process uses.
+    pub memory: u64,
     /// Cores the process may run on.
     pub cores: String,
+}
+
+/// The whole system's memory in bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Memory {
+    /// What Linux can use, which is a little less than what is installed.
+    pub total: u64,
+    /// Without what Linux would free up when needed, such as cached files.
+    pub used: u64,
+}
+
+impl Memory {
+    pub fn percent(&self, bytes: u64) -> f32 {
+        (100.0 * bytes as f64 / self.total.max(1) as f64) as f32
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -49,6 +68,7 @@ pub struct Sampler {
     known: HashMap<i32, Known>,
     /// Load per CPU, 0 to 100.
     pub core_load: HashMap<usize, f32>,
+    pub memory: Memory,
     pub processes: Vec<ProcessRow>,
 }
 
@@ -67,6 +87,10 @@ impl Sampler {
             })
             .collect();
         self.cpus = cpus;
+        // Read every time, as virtual machines can gain or lose memory.
+        self.memory = parse_memory(&fs::read_to_string("/proc/meminfo")?)
+            .ok_or_else(|| io::Error::other("unexpected contents in /proc/meminfo"))?;
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64;
 
         let now = Instant::now();
         let elapsed = self
@@ -107,6 +131,10 @@ impl Sampler {
                 name: process::display_name(&names).to_string(),
                 names: names.clone(),
                 load: (100.0 * used as f64 / capacity) as f32,
+                memory: fs::read_to_string(format!("/proc/{pid}/statm"))
+                    .ok()
+                    .and_then(|s| own_pages(&s))
+                    .map_or(0, |pages| pages * page_size),
                 cores: process::affinity(pid).map_or("?".to_string(), |c| format_list(&c)),
             });
             known.insert(
@@ -128,6 +156,7 @@ impl Sampler {
 pub struct AppGroup {
     pub name: String,
     pub load: f32,
+    pub memory: u64,
     /// Cores its processes may run on, or None if they differ.
     pub cores: Option<String>,
     pub processes: Vec<ProcessRow>,
@@ -155,6 +184,7 @@ pub fn group(rows: Vec<ProcessRow>) -> Vec<AppGroup> {
         AppGroup {
             name,
             load: processes.iter().map(|p| p.load).sum(),
+            memory: processes.iter().map(|p| p.memory).sum(),
             cores: same.then(|| cores.clone()),
             processes,
         }
@@ -180,6 +210,13 @@ pub fn sort(apps: &mut [AppGroup], key: SortKey, ascending: bool) {
                     .sort_by(|a, b| directed(a.load.total_cmp(&b.load)));
             }
         }
+        SortKey::Memory => {
+            apps.sort_by(|a, b| directed(a.memory.cmp(&b.memory)));
+            for app in apps {
+                app.processes
+                    .sort_by(|a, b| directed(a.memory.cmp(&b.memory)));
+            }
+        }
     }
 }
 
@@ -203,6 +240,25 @@ impl Stat {
             start: field(19)?,
         })
     }
+}
+
+/// Resident pages, without those shared with other processes, which would be
+/// counted several times for apps with many processes.
+fn own_pages(statm: &str) -> Option<u64> {
+    let mut fields = statm.split_whitespace().skip(1).map(|f| f.parse().ok());
+    let (resident, shared): (u64, u64) = (fields.next()??, fields.next()??);
+    Some(resident.saturating_sub(shared))
+}
+
+fn parse_memory(meminfo: &str) -> Option<Memory> {
+    let bytes = |name: &str| {
+        let line = meminfo.lines().find_map(|l| l.strip_prefix(name))?;
+        let kib: u64 = line.split_whitespace().next()?.parse().ok()?;
+        Some(kib * 1024)
+    };
+    let total = bytes("MemTotal:")?;
+    let used = total.saturating_sub(bytes("MemAvailable:")?);
+    Some(Memory { total, used })
 }
 
 fn parse_cpu_times(stat: &str) -> HashMap<usize, CpuTimes> {
@@ -237,6 +293,7 @@ mod tests {
             name: name.to_string(),
             names: Arc::new(vec![name.to_string()]),
             load,
+            memory: 0,
             cores: String::new(),
         }
     }
@@ -256,6 +313,31 @@ mod tests {
         assert_eq!(order(SortKey::Name, false), ["Zed", "bash", "App"]);
         assert_eq!(order(SortKey::Load, true), ["App", "bash", "Zed"]);
         assert_eq!(order(SortKey::Load, false), ["Zed", "App", "bash"]);
+    }
+
+    #[test]
+    fn sums_and_sorts_memory() {
+        let with = |pid, name, memory| ProcessRow {
+            memory,
+            ..row(pid, name, 0.0)
+        };
+        let mut apps = group(vec![with(1, "a", 5), with(2, "b", 3), with(3, "b", 4)]);
+        sort(&mut apps, SortKey::Memory, false);
+        assert_eq!((apps[0].name.as_str(), apps[0].memory), ("b", 7));
+        assert_eq!(apps[0].processes[0].pid, 3);
+        sort(&mut apps, SortKey::Memory, true);
+        assert_eq!(apps[0].name, "a");
+    }
+
+    #[test]
+    fn parses_memory() {
+        let text = "MemTotal:  1000 kB\nMemFree: 100 kB\nMemAvailable:  750 kB\n";
+        let memory = parse_memory(text).unwrap();
+        assert_eq!((memory.total, memory.used), (1_024_000, 256_000));
+        assert_eq!(memory.percent(memory.used), 25.0);
+        assert_eq!(parse_memory("MemTotal: 1 kB"), None);
+        assert_eq!(own_pages("900 50 20 1 0 30 0"), Some(30));
+        assert_eq!(own_pages(""), None);
     }
 
     #[test]

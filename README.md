@@ -30,59 +30,115 @@ Linux Lasso keeps apps on the CPU cores you choose, and applies that choice agai
 - **CPU priority:** give an app more CPU time when others want the same cores, or make it step back.
 - **One-off moves:** move a running app or a single process without saving anything.
 - **Automatic core groups:** 3D Cache, Freq and CCD groups are detected from your system, so you don't need to know the core numbers.
-- **Usage charts:** total CPU use over the last 60 seconds, and the load on each core.
-- **Grouped app list:** one row per app with its total CPU use, which expands to show each process. You can sort and search it.
+- **Usage charts:** total CPU use over the last 60 seconds, the load on each core, and how much memory is in use.
+- **Grouped app list:** one row per app with its total CPU and memory use, which expands to show each process. You can sort and search it.
 - **Starter rules:** suggested rules for game launchers and everyday apps on supported CPUs.
 - **Import and export:** back up your rules or copy them to another PC.
 - **Background service:** applies your rules without the window open.
 
 ## Requirements
 
-- Linux with systemd for the included background service and for CPU priority. Without systemd, you can start `linux-lasso daemon` another way, but most of the priority feature won't work.
-- [Rust](https://rustup.rs) 1.95 or newer and a C compiler such as `gcc`, to build it.
+- A 64-bit Linux distro with glibc 2.35 or newer for the packages, such as Ubuntu 22.04, Debian 12 or anything more recent.
+- systemd, for the included background service and for CPU priority. Without systemd, you can [build it yourself](#from-source) and start `linux-lasso daemon` another way, but most of the priority feature won't work.
 - A Wayland or X11 desktop with OpenGL, for the window.
-- A desktop portal such as `xdg-desktop-portal`, for the import and export file dialogs. Most desktops include one.
+- A desktop portal such as `xdg-desktop-portal`, for the import and export file dialogs, and to follow the desktop's light or dark mode. Most desktops include one.
 
-It has only been tested on a Ryzen 9 9950X3D running Nobara with KDE Plasma. Other CPUs and distros may work, but nobody has confirmed it yet.
+It has only been used on a Ryzen 9 9950X3D running Nobara with KDE Plasma. The packages have been test-installed on Fedora 44, openSUSE Tumbleweed, Debian 12, and Ubuntu 22.04 and 24.04, but nobody has confirmed how well it works on other CPUs and desktops yet.
 
 ## Installation
 
-There are no ready-made packages yet, so you build it from source:
+### 1. Download the package
+
+Get the file for your distro from the [latest release](https://github.com/laukik27/Linux_Lasso/releases/latest):
+
+| Distro | File |
+|---|---|
+| Fedora, Nobara, openSUSE | `linux-lasso-<version>.x86_64.rpm` |
+| Debian, Ubuntu, Mint, Pop!_OS | `linux-lasso_<version>_amd64.deb` |
+| Arch and others | None yet, so install it [from source](#from-source) |
+
+### 2. Install it
+
+Open a terminal in the folder you downloaded it to, and run the line for your distro:
+
+```bash
+sudo dnf install ./linux-lasso-*.rpm                          # Fedora, Nobara
+sudo zypper install --allow-unsigned-rpm ./linux-lasso-*.rpm  # openSUSE
+sudo apt install ./linux-lasso_*.deb                          # Debian, Ubuntu, Mint, Pop!_OS
+```
+
+If you have an older copy that you installed by hand, [remove that first](#if-you-installed-an-earlier-version-by-hand).
+
+### 3. Start it
+
+Open **Linux Lasso** from your app menu. The background service, which applies your rules without the window, starts by itself from your next login on. To start it right away:
+
+```bash
+systemctl --user daemon-reload
+systemctl --user start linux-lasso
+```
+
+The service is on for every user of the PC, and does nothing until you make a rule. To turn it off for yourself, run `systemctl --user mask --now linux-lasso`.
+
+### Updating
+
+Download the newer package and install it the same way. Your rules are kept.
+
+### From source
+
+This works on any distro, including Arch. You need `make`, [Rust](https://rustup.rs) 1.95 or newer and a C compiler such as `gcc`.
 
 ```bash
 git clone https://github.com/laukik27/Linux_Lasso.git
 cd Linux_Lasso
-cargo build --release
+make
+sudo make install
 ```
 
-Install the program and its app menu entry for your user:
+That installs it in `/usr/local` for all users. To install it only for yourself, without root, use this as the last step instead:
 
 ```bash
-install -Dm755 target/release/linux-lasso ~/.local/bin/linux-lasso
-install -Dm644 contrib/linux-lasso.desktop ~/.local/share/applications/linux-lasso.desktop
+make install PREFIX=~/.local
 ```
 
-`~/.local/bin` must be on your `PATH`, or the app menu entry won't work.
+`~/.local/bin` must then be on your `PATH`, or the app menu entry won't work.
 
-Then turn on the background service, so your rules apply from the moment you log in:
+Either way, turn on the background service, so your rules apply from the moment you log in:
 
 ```bash
-install -Dm644 contrib/linux-lasso.service ~/.config/systemd/user/linux-lasso.service
 systemctl --user daemon-reload
 systemctl --user enable --now linux-lasso
 ```
 
-To update later, run `git pull`, then build and install the program again, and restart the service:
+To update later, run `git pull`, then `make` and the same install command again, and restart the service with `systemctl --user restart linux-lasso`.
+
+### If you installed an earlier version by hand
+
+Versions before the packages were copied into your home folder. Remove that copy first, as it would be used instead of the new one. Your rules are kept.
 
 ```bash
-systemctl --user restart linux-lasso
+systemctl --user disable --now linux-lasso
+rm -f ~/.config/systemd/user/linux-lasso.service
+rm -f ~/.local/bin/linux-lasso
+rm -f ~/.local/share/applications/linux-lasso.desktop
+rm -f ~/.local/share/icons/hicolor/scalable/apps/linux-lasso.svg
+```
+
+### If the icon is missing
+
+Log out and back in. On KDE Plasma, this does it without logging out:
+
+```bash
+dbus-send --session --type=signal /KIconLoader org.kde.KIconLoader.iconChanged int32:0
 ```
 
 ## Using the window
 
 Open **Linux Lasso** from your app menu, or run `linux-lasso`.
 
-**Running apps** lists what is running now. Right-click an app to:
+The top of the window shows your CPU, its total use, the load on each core, and how much of your memory is in use. The dot beside **Rules active** shows whether the background service is applying your rules; point at it for details. Blue stands for 3D Cache cores and orange for Freq cores throughout the window.
+
+**Running apps** lists what is running now, and marks apps that have a rule. Point at an app's allowed cores to see their numbers, or at its memory percentage to see the amount. Click a column title to sort by it. Right-click an app to:
 
 - **Always run on** certain cores, which saves a rule for every process with that name
 - **Move for now to** certain cores, which lasts until the app closes
@@ -91,9 +147,13 @@ Open **Linux Lasso** from your app menu, or run `linux-lasso`.
 
 Click an app with several processes to expand it. Right-clicking one of those processes lets you move only that one.
 
-**Saved rules** lists every rule, including those for apps that aren't running. Click a rule's cores or priority to change them, or tick **Enforce** to keep the app on them.
+**Saved rules** lists every rule, including those for apps that aren't running. Click a rule's cores or priority to change them, tick **Enforce** to keep the app on its cores, or click the cross to remove the rule.
 
-The **Rules** button has the starter rules, import and export.
+The **Rules** button has the starter rules, import and export. The window uses your desktop's font.
+
+**Theme** switches between light and dark. **System**, the default, follows your desktop, also when you change it while the window is open. This needs a desktop portal that shares the setting, as those of KDE Plasma and GNOME do. Without one, the window is dark. Your choice is kept in `~/.config/linux-lasso/window.toml`.
+
+Icons come from your icon theme, and from Steam's own files for its games. Background programs without an icon show a small outline instead, and so does a game with a saved rule until it runs while the window is open.
 
 | Shortcut | Action |
 |---|---|
@@ -204,6 +264,12 @@ The watcher checks the weights every 3 seconds, because desktops such as KDE Pla
 
 Programs started by an app usually share its group, so they also share its priority. For example, High for a game started from Steam raises Steam as well. Low is more careful: if the app isn't the main one in its group, only that app is lowered, using `nice`.
 
+### Memory figures
+
+The RAM bar shows what is in use out of the memory Linux can use, which is a little less than what is installed. Files that Linux only keeps in memory to open them faster don't count as used.
+
+**Memory %** leaves out memory that processes share with each other, as it would otherwise be counted several times for apps such as browsers. The apps therefore add up to less than the RAM bar shows.
+
 ### Service and window
 
 The service and the window use the same watcher. Only one of them applies rules at a time, and the other takes over if it stops.
@@ -236,11 +302,19 @@ journalctl --user -u linux-lasso -f
 
 ## Uninstalling
 
+Use the way that matches how you installed it:
+
+```bash
+sudo dnf remove linux-lasso       # Fedora, Nobara
+sudo zypper remove linux-lasso    # openSUSE
+sudo apt remove linux-lasso       # Debian, Ubuntu, Mint
+```
+
+If you installed it from source, turn the service off, and then run this in the source folder, with the same `PREFIX` as before:
+
 ```bash
 systemctl --user disable --now linux-lasso
-rm ~/.config/systemd/user/linux-lasso.service
-rm ~/.local/share/applications/linux-lasso.desktop
-rm ~/.local/bin/linux-lasso
+sudo make uninstall               # or: make uninstall PREFIX=~/.local
 ```
 
 Your rules stay in `~/.config/linux-lasso`. Delete that folder too if you don't want to keep them. Apps that are still running keep their current cores until you restart them.
@@ -248,10 +322,33 @@ Your rules stay in `~/.config/linux-lasso`. Delete that folder too if you don't 
 ## Development
 
 ```bash
-cargo test
-cargo clippy --all-targets -- -D warnings
 cargo fmt
+make check    # formatting, lints, tests, and the menu entry and app store files
 ```
+
+`make check` also needs `desktop-file-validate` and `appstreamcli`.
+
+### Building the packages
+
+```bash
+make packages
+```
+
+This puts the `.rpm` and `.deb` in `dist/`. It needs [Podman](https://podman.io), or Docker with `make packages CONTAINER=docker`, and downloads about 1 GB the first time. Building in a container with an older system is what makes the packages work on more distros than your own.
+
+### Publishing a release
+
+1. Set the new version in `Cargo.toml`, run `cargo build` to update `Cargo.lock`, and add the version to the `releases` in `contrib/io.github.laukik27.linux-lasso.metainfo.xml`.
+2. Merge that into `main`, then tag it there and push the tag:
+
+   ```bash
+   git tag v0.1.0
+   git push origin v0.1.0
+   ```
+
+3. GitHub builds both packages and attaches them to a draft release, which takes a few minutes. Look it over on the [Releases page](https://github.com/laukik27/Linux_Lasso/releases), and publish it.
+
+### Files
 
 | File | Purpose |
 |---|---|
@@ -263,10 +360,15 @@ cargo fmt
 | `src/topology.rs` | Detecting cores and groups |
 | `src/rules.rs` | Loading, saving, importing and exporting rules |
 | `src/cpu_defaults.rs` | Defaults and starter rules for known CPUs |
-| `src/stats.rs` | CPU use per core and per app |
+| `src/stats.rs` | CPU use per core and per app, and memory use |
 | `src/gui.rs` | Main window |
+| `src/appearance.rs` | Light and dark mode |
+| `src/icons.rs` | Finding and drawing app icons |
+| `src/theme.rs` | Colors, fonts and shared parts of the window's look |
 | `src/charts.rs`, `src/lasso_menu.rs`, `src/rules_view.rs`, `src/config_menu.rs` | Parts of the window |
-| `contrib/` | systemd service and app menu entry |
+| `contrib/` | systemd service, app menu entry, icon and app store description |
+| `packaging/`, `Makefile` | Packages and installation |
+| `.github/workflows/` | Building the packages for a release |
 
 Bug reports are welcome. Please include your CPU model, your distro and the output of `linux-lasso topology`.
 

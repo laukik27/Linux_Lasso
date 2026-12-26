@@ -3,6 +3,7 @@
 use crate::cpu_defaults::{self, CpuDefaults, Role, StarterRule};
 use crate::lasso_menu::Outcome;
 use crate::rules::Rules;
+use crate::theme;
 use crate::topology::{Topology, label};
 use eframe::egui::{self, Ui};
 use std::path::{Path, PathBuf};
@@ -41,7 +42,8 @@ impl ConfigMenu {
     pub fn button(&mut self, ui: &mut Ui, cpu: Option<&'static CpuDefaults>, rules_path: &Path) {
         let idle = self.dialog.is_none() && self.prompt.is_none() && self.starters.is_none();
         ui.add_enabled_ui(idle, |ui| {
-            ui.menu_button("Rules", |ui| {
+            theme::dropdown(ui, None, "Rules", |ui| {
+                theme::roomy_menu(ui);
                 let starters = ui.add_enabled(cpu.is_some(), egui::Button::new("Starter rules…"));
                 let starters = starters.on_disabled_hover_text(
                     "Available on the Ryzen 9 7900X3D, 7950X3D, 9900X3D and 9950X3D",
@@ -151,7 +153,8 @@ impl ConfigMenu {
                             (Role::Games, "Game launchers"),
                             (Role::Background, "Everyday apps"),
                         ] {
-                            ui.strong(format!("{title}: always on {}", label(cpu.cores(role))));
+                            let title = format!("{title}: always on {}", label(cpu.cores(role)));
+                            ui.label(theme::bold(title));
                             ui.weak(match role {
                                 Role::Games => {
                                     "Games start on the same cores as their launcher, so this \
@@ -166,7 +169,7 @@ impl ConfigMenu {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     let any = starters.rules.iter().any(|(_, ticked)| *ticked);
-                    let button = egui::Button::new("Add ticked rules");
+                    let button = theme::primary(ui, "Add ticked rules");
                     add = ui.add_enabled(any, button).clicked();
                     cancelled = ui.button("Cancel").clicked();
                 });
@@ -233,7 +236,7 @@ impl ConfigMenu {
                 );
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    if ui.button("Add to my rules").clicked() {
+                    if ui.add(theme::primary(ui, "Add to my rules")).clicked() {
                         replace = Some(false);
                     }
                     if ui.button("Replace my rules").clicked() {

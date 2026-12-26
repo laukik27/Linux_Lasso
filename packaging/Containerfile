@@ -1,0 +1,6 @@
+# Debian 12 has an old enough glibc (2.36) for the packages to work on most
+# distros that are still supported.
+FROM docker.io/library/rust:1-bookworm
+RUN cargo install --locked cargo-deb@3.8.0 cargo-generate-rpm@0.21.1
+COPY build.sh /usr/local/bin/build-packages
+CMD ["sh", "/usr/local/bin/build-packages"]
