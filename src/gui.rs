@@ -420,6 +420,7 @@ impl App {
             Action::OpenPicker(scope) => {
                 self.picker = Some(Picker::new(target, scope, &self.topology));
             }
+            Action::Enforce(on) => self.finish(target.set_enforce(on, &self.rules_path)),
             Action::RemoveRule => self.finish(target.remove_rule(&self.rules_path)),
         }
     }

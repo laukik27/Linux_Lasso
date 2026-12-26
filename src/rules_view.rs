@@ -22,12 +22,13 @@ pub fn show(
         .striped(true)
         .auto_shrink(false)
         .cell_layout(Layout::left_to_right(Align::Center))
-        .column(Column::remainder().at_least(140.0).clip(true))
-        .column(Column::exact(150.0).clip(true))
+        .column(Column::remainder().at_least(110.0).clip(true))
         .column(Column::exact(130.0).clip(true))
+        .column(Column::exact(70.0))
+        .column(Column::exact(120.0).clip(true))
         .column(Column::exact(80.0))
         .header(24.0, |mut header| {
-            for title in ["App", "Always runs on", "Now", ""] {
+            for title in ["App", "Always runs on", "Enforce", "Now", ""] {
                 header.col(|ui| {
                     ui.strong(title);
                 });
@@ -51,6 +52,13 @@ pub fn show(
                         }
                     });
                     menu.response.on_hover_text("Change the cores");
+                });
+                row.col(|ui| {
+                    let mut enforce = rule.enforce;
+                    let tick = ui.checkbox(&mut enforce, "");
+                    if tick.on_hover_text(lasso_menu::ENFORCE_HINT).changed() {
+                        act(Action::Enforce(enforce));
+                    }
                 });
                 row.col(|ui| {
                     if topology.resolve(&rule.cores).is_err() {

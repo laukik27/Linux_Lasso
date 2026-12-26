@@ -1,5 +1,6 @@
 //! Lassoing a process from the window: the right-click menu and core picker.
 
+use crate::moved;
 use crate::process;
 use crate::rules::{Rule, Rules};
 use crate::topology::{CpuSet, Topology, format_list, label};
@@ -36,6 +37,8 @@ pub enum Action {
     Lasso(Scope, String),
     OpenPicker(Scope),
     RemoveRule,
+    /// Turn enforcement of the saved rule on or off.
+    Enforce(bool),
 }
 
 impl Target {
@@ -94,6 +97,7 @@ impl Target {
                 let mut rules = Rules::load(path)?;
                 rules.set(&self.app, cores);
                 rules.save(path)?;
+                moved::forget(&self.app)?;
                 Ok(format!("{} will always run on cores {list}", self.app))
             }
             Scope::Once => match self.pid {
@@ -109,6 +113,7 @@ impl Target {
         if !names.iter().any(|n| self.names.contains(n)) {
             return Err(format!("{} has exited", self.name));
         }
+        moved::remember(&[pid])?;
         process::set_affinity(pid, cpus).map_err(|e| format!("cannot move {}: {e}", self.name))?;
         let list = format_list(cpus);
         Ok(format!("Moved {} (PID {pid}) to cores {list}", self.name))
@@ -116,12 +121,12 @@ impl Target {
 
     /// Looks the processes up again, as they come and go while the menu is open.
     fn move_app(&self, cpus: &CpuSet) -> Outcome {
-        let pids = process::controllable_pids().map_err(|e| format!("cannot read /proc: {e}"))?;
+        let mut pids =
+            process::controllable_pids().map_err(|e| format!("cannot read /proc: {e}"))?;
+        pids.retain(|pid| process::display_name(&process::names(*pid)) == self.name);
+        moved::remember(&pids)?;
         let mut moved = 0;
         for pid in pids {
-            if process::display_name(&process::names(pid)) != self.name {
-                continue;
-            }
             match process::set_affinity(pid, cpus) {
                 Ok(()) => moved += 1,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -138,6 +143,20 @@ impl Target {
         ))
     }
 
+    pub fn set_enforce(&self, enforce: bool, path: &Path) -> Outcome {
+        let mut rules = Rules::load(path)?;
+        if !rules.set_enforce(&self.app, enforce) {
+            return Err(format!("no rule for {}", self.app));
+        }
+        rules.save(path)?;
+        if enforce {
+            moved::forget(&self.app)?;
+            Ok(format!("{} will be kept on its cores", self.app))
+        } else {
+            Ok(format!("{} will only be moved when it starts", self.app))
+        }
+    }
+
     pub fn remove_rule(&self, path: &Path) -> Outcome {
         let mut rules = Rules::load(path)?;
         rules.remove(&self.app);
@@ -148,6 +167,9 @@ impl Target {
 
 /// A message for the user: what was done, or why it failed.
 pub type Outcome = Result<String, String>;
+
+pub const ENFORCE_HINT: &str = "Keeps checking the app and puts it back if the app itself or \
+    another tool, such as GameMode, changes its cores. Moving it for now still works.";
 
 /// `games` is the core group to mark as recommended for games, if any.
 pub fn show(
@@ -178,8 +200,13 @@ pub fn show(
             action = action.take().or(core_choices(ui, topology, games, scope));
         });
     }
-    if target.rule.is_some() {
+    if let Some(rule) = &target.rule {
         ui.separator();
+        let mut enforce = rule.enforce;
+        let tick = ui.checkbox(&mut enforce, "Enforce rule");
+        if tick.on_hover_text(ENFORCE_HINT).changed() {
+            action = Some(Action::Enforce(enforce));
+        }
         if ui.button("Remove rule").clicked() {
             action = Some(Action::RemoveRule);
         }
