@@ -1,5 +1,6 @@
-//! The window: load per core on top, running processes below.
+//! The window: load per core and memory on top, running processes below.
 
+use crate::appearance;
 use crate::charts::{self, CoreGroup, GAP, History};
 use crate::config_menu::ConfigMenu;
 use crate::cpu_defaults::CpuDefaults;
@@ -84,6 +85,7 @@ pub fn run(rules_path: PathBuf, topology: Topology) -> Result<(), String> {
         options,
         Box::new(move |cc| {
             theme::apply(&cc.egui_ctx);
+            appearance::start(&cc.egui_ctx, &rules_path);
             Ok(Box::new(App::new(rules_path, topology)))
         }),
     )
@@ -190,6 +192,7 @@ impl App {
     }
 
     fn header(&mut self, ui: &mut Ui) {
+        let mut theme_error = None;
         ui.horizontal(|ui| {
             self.icons.show(ui, "linux-lasso", &[], None);
             ui.heading(&self.cpu_name);
@@ -206,6 +209,7 @@ impl App {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let cpu = self.usable_cpu();
                 self.config_menu.button(ui, cpu, &self.rules_path);
+                theme_error = appearance::menu(ui, &self.rules_path);
                 ui.add_space(4.0);
                 let colors = theme::palette(ui);
                 let (color, text, hint) = if let Some(e) = &*self.watcher.error.lock().unwrap() {
@@ -226,6 +230,9 @@ impl App {
                 status.on_hover_text(hint);
             });
         });
+        if let Some(e) = theme_error {
+            self.finish(Err(e));
+        }
         if let Some(e) = &self.sample_error {
             ui.colored_label(
                 ui.visuals().error_fg_color,
@@ -416,10 +423,11 @@ impl App {
             .auto_shrink(false)
             .min_scrolled_height(0.0)
             .cell_layout(Layout::left_to_right(Align::Center))
-            .column(Column::remainder().at_least(150.0).clip(true))
-            .column(Column::exact(72.0))
+            .column(Column::remainder().at_least(130.0).clip(true))
+            .column(Column::exact(64.0))
             .column(Column::exact(84.0))
-            .column(Column::exact(168.0).clip(true))
+            .column(Column::exact(96.0))
+            .column(Column::exact(140.0).clip(true))
             .header(28.0, |mut header| {
                 header.col(|ui| self.sort_header(ui, "Name", SortKey::Name, "Sort by name"));
                 header.col(|ui| {
@@ -430,6 +438,13 @@ impl App {
                         "Sort by CPU use. 100% is the whole CPU, with every core fully used.";
                     ui.with_layout(right, |ui| {
                         self.sort_header(ui, "CPU %", SortKey::Load, hint);
+                    });
+                });
+                header.col(|ui| {
+                    let hint = "Sort by memory. 100% is all of this PC's memory. What a process \
+                                shares with others is left out.";
+                    ui.with_layout(right, |ui| {
+                        self.sort_header(ui, "Memory %", SortKey::Memory, hint);
                     });
                 });
                 header.col(|ui| {
@@ -449,6 +464,7 @@ impl App {
                 let target = &mut self.target;
                 let expanded = &mut self.expanded;
                 let icons = &mut self.icons;
+                let memory = self.sampler.memory;
                 let rules = self.rules.as_ref().map_or(&[][..], |r| &r.rules);
                 // Selectable text would take the clicks meant for the row.
                 let text = |s: RichText| egui::Label::new(s).selectable(false);
@@ -511,6 +527,18 @@ impl App {
                             false => load_text,
                         };
                         ui.with_layout(right, |ui| ui.add(text(load_text)));
+                    });
+                    row.col(|ui| {
+                        let bytes = process.map_or(app.memory, |p| p.memory);
+                        let percent = memory.percent(bytes);
+                        let amount = RichText::new(format!("{percent:.1}%"));
+                        let amount = match percent < 0.05 {
+                            true => amount.weak(),
+                            false => amount,
+                        };
+                        ui.with_layout(right, |ui| {
+                            ui.add(text(amount)).on_hover_text(charts::gigabytes(bytes));
+                        });
                     });
                     row.col(|ui| {
                         let cores = process.map(|p| p.cores.as_str());
@@ -681,7 +709,8 @@ impl eframe::App for App {
             self.header(ui);
             let groups = self.core_groups();
             let load = &self.sampler.core_load;
-            charts::show(ui, &self.history, &groups, load, compact);
+            let memory = &self.sampler.memory;
+            charts::show(ui, &self.history, &groups, load, memory, compact);
             theme::card(ui).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 5.0;
                 self.tabs(ui);

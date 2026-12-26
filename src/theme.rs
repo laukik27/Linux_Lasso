@@ -31,6 +31,7 @@ pub struct Palette {
     /// 3D Cache cores, or all cores when there is only one kind.
     pub cache: Color32,
     pub freq: Color32,
+    pub memory: Color32,
     pub warn: Color32,
     pub error: Color32,
 }
@@ -49,6 +50,7 @@ const DARK: Palette = Palette {
     on_accent: Color32::from_rgb(0x08, 0x1c, 0x18),
     cache: Color32::from_rgb(0x3d, 0x8f, 0xec),
     freq: Color32::from_rgb(0xe0, 0x7f, 0x35),
+    memory: Color32::from_rgb(0xa3, 0x86, 0xf0),
     warn: Color32::from_rgb(0xe3, 0xb3, 0x41),
     error: Color32::from_rgb(0xf2, 0x77, 0x7a),
 };
@@ -66,6 +68,7 @@ const LIGHT: Palette = Palette {
     on_accent: Color32::from_rgb(0xff, 0xff, 0xff),
     cache: Color32::from_rgb(0x25, 0x7d, 0xe0),
     freq: Color32::from_rgb(0xcf, 0x64, 0x16),
+    memory: Color32::from_rgb(0x7a, 0x56, 0xd0),
     warn: Color32::from_rgb(0x8a, 0x61, 0x00),
     error: Color32::from_rgb(0xc4, 0x31, 0x3a),
 };

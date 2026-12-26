@@ -1,3 +1,4 @@
+mod appearance;
 mod charts;
 mod config_menu;
 mod cpu_defaults;

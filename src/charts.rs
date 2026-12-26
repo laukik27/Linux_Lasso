@@ -1,5 +1,6 @@
-//! The CPU charts: total usage over time, and the load of each core.
+//! The charts: total CPU usage over time, the load of each core, and memory.
 
+use crate::stats::Memory;
 use crate::theme::{self, Palette};
 use eframe::egui::{
     self, Align2, Color32, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, TextStyle, Ui, lerp, pos2,
@@ -14,6 +15,8 @@ const SPAN: Duration = Duration::from_secs(60);
 const TITLE: f32 = 18.0;
 /// Space for the labels below a plot.
 const LABELS: f32 = 17.0;
+/// Width of the memory card.
+const MEMORY: f32 = 100.0;
 /// Space between cards.
 pub const GAP: f32 = 8.0;
 /// Groups of cores are stacked up to this many before starting a new column.
@@ -49,13 +52,15 @@ fn y_of(plot: Rect, percent: f32) -> f32 {
     lerp(plot.bottom()..=plot.top(), percent / 100.0)
 }
 
-/// Total usage on the left, and a card for each group of cores on the right.
+/// Total usage on the left, a card for each group of cores next to it, and
+/// memory on the right.
 /// `compact` makes them lower, to leave a small window room for the apps.
 pub fn show(
     ui: &mut Ui,
     history: &History,
     groups: &[CoreGroup],
     core_load: &HashMap<usize, f32>,
+    memory: &Memory,
     compact: bool,
 ) {
     let columns = groups.len().div_ceil(MAX_ROWS).max(1);
@@ -70,6 +75,9 @@ pub fn show(
     let height = row_height * rows as f32 + GAP * (rows - 1) as f32;
     let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
     let colors = theme::palette(ui);
+
+    let (area, right) = area.split_left_right_at_x(area.right() - MEMORY - GAP);
+    memory_bar(ui, colors, right.with_min_x(right.left() + GAP), memory);
 
     let split = area.left() + area.width() * 0.34;
     let left = Rect::from_min_max(area.min, pos2(split, area.bottom()));
@@ -127,7 +135,7 @@ fn value(ui: &Ui, inside: Rect, percent: f32, size: f32, color: Color32) {
 }
 
 fn usage_graph(ui: &mut Ui, colors: &Palette, area: Rect, history: &History) {
-    let inside = card(ui, colors, area, None, "Total usage");
+    let inside = card(ui, colors, area, None, "CPU usage");
     value(ui, inside, history.latest(), 20.0, colors.ink);
     let plot = Rect::from_min_max(inside.min + vec2(34.0, 6.0), inside.max - vec2(0.0, LABELS));
     for percent in [0, 50, 100] {
@@ -199,6 +207,50 @@ fn usage_graph(ui: &mut Ui, colors: &Palette, area: Rect, history: &History) {
     }
 }
 
+/// One bar for all memory, filled up to what is in use.
+fn memory_bar(ui: &mut Ui, colors: &Palette, area: Rect, memory: &Memory) {
+    let percent = memory.percent(memory.used);
+    let inside = card(ui, colors, area, None, "RAM");
+    value(ui, inside, percent, 14.0, colors.ink);
+
+    // The amounts take two lines, to fit any size.
+    let track = inside.with_max_y(inside.bottom() - 2.0 * LABELS);
+    let hover = ui.interact(area, ui.scope_id().with("memory"), Sense::hover());
+    let empty = match hover.hovered() {
+        true => colors.hovered,
+        false => colors.control,
+    };
+    fill_bar(ui, track, percent, empty, colors.memory);
+    let center = |up: f32| pos2(inside.center().x, inside.bottom() - up);
+    let (used, total) = (gigabytes(memory.used), gigabytes(memory.total));
+    let anchor = Align2::CENTER_BOTTOM;
+    small(ui, colors, center(LABELS - 3.0), anchor, &used);
+    small(ui, colors, center(0.0), anchor, format!("of {total}"));
+    hover.on_hover_text(format!(
+        "{used} of {total} in use. Files that Linux only keeps in memory to open them faster \
+         are not counted. The total is a little less than what is installed, as the \
+         hardware reserves some."
+    ));
+}
+
+/// With one decimal place where it matters.
+pub fn gigabytes(bytes: u64) -> String {
+    let gb = bytes as f64 / (1u64 << 30) as f64;
+    match bytes >> 20 {
+        mb @ ..1000 => format!("{mb} MB"),
+        ..102400 => format!("{gb:.1} GB"),
+        _ => format!("{gb:.0} GB"),
+    }
+}
+
+fn fill_bar(ui: &Ui, track: Rect, percent: f32, empty: Color32, color: Color32) {
+    ui.painter().rect_filled(track, 3.0, empty);
+    let filled = track.with_min_y(y_of(track, percent));
+    // A corner larger than the bar itself would bulge out of it.
+    let radius = (filled.height() / 2.0).min(3.0);
+    ui.painter().rect_filled(filled, radius, color);
+}
+
 /// One bar per logical CPU. `slots` is how many the widest group has, so that
 /// stacked groups line up.
 fn core_bars(
@@ -233,11 +285,7 @@ fn core_bars(
             true => colors.hovered,
             false => colors.control,
         };
-        ui.painter().rect_filled(track, 3.0, empty);
-        let filled = track.with_min_y(y_of(track, load));
-        // A corner larger than the bar itself would bulge out of it.
-        let radius = (filled.height() / 2.0).min(3.0);
-        ui.painter().rect_filled(filled, radius, color);
+        fill_bar(ui, track, load, empty, color);
         hover.on_hover_text(format!("Core {cpu}: {load:.0}%"));
         if i % label_every == 0 {
             let at = pos2(center, inside.bottom());
@@ -249,6 +297,13 @@ fn core_bars(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn formats_amounts() {
+        assert_eq!(gigabytes(900 << 20), "900 MB");
+        assert_eq!(gigabytes(63361120 << 10), "60.4 GB");
+        assert_eq!(gigabytes(256 << 30), "256 GB");
+    }
 
     #[test]
     fn history_keeps_one_point_past_the_span() {
