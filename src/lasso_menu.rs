@@ -136,7 +136,13 @@ impl Target {
 /// A message for the user: what was done, or why it failed.
 pub type Outcome = Result<String, String>;
 
-pub fn show(ui: &mut Ui, target: &Target, topology: &Topology) -> Option<Action> {
+/// `games` is the core group to mark as recommended for games, if any.
+pub fn show(
+    ui: &mut Ui,
+    target: &Target,
+    topology: &Topology,
+    games: Option<&str>,
+) -> Option<Action> {
     let mut action = None;
     let title = match target.pid {
         Some(pid) => format!("{} (PID {pid})", target.name),
@@ -157,12 +163,23 @@ pub fn show(ui: &mut Ui, target: &Target, topology: &Topology) -> Option<Action>
     ] {
         ui.menu_button(label, |ui| {
             for (spec, label) in choices(topology) {
-                let button = ui.button(label);
-                if spec == "3dcache-nz" {
+                let mut button = egui::Button::new(label);
+                if games == Some(spec.as_str()) {
+                    button = button.shortcut_text("Best for games");
+                }
+                let button = ui.add(button);
+                if ["3dcache", "3dcache-nz", "freq"].contains(&spec.as_str()) {
                     // Beside the menu, so it does not cover the other choices.
                     let mut tip = egui::Tooltip::for_enabled(&button).gap(12.0);
                     tip.popup = tip.popup.align(egui::RectAlign::RIGHT_START);
-                    tip.show(|ui| explain_nz(ui, topology));
+                    tip.show(|ui| {
+                        ui.set_max_width(340.0);
+                        match spec.as_str() {
+                            "3dcache" => explain_cache(ui),
+                            "freq" => explain_freq(ui),
+                            _ => explain_nz(ui, topology),
+                        }
+                    });
                 }
                 if button.clicked() {
                     action = Some(Action::Lasso(scope, spec));
@@ -186,11 +203,27 @@ pub fn show(ui: &mut Ui, target: &Target, topology: &Topology) -> Option<Action>
     action
 }
 
+fn explain_cache(ui: &mut Ui) {
+    ui.strong("3D Cache");
+    ui.label(
+        "The cores with the extra-large L3 cache. Most games run best here, because \
+         they keep reusing more data than a normal cache can hold.",
+    );
+}
+
+fn explain_freq(ui: &mut Ui) {
+    ui.strong("Freq");
+    ui.label(
+        "The cores that reach higher clock speeds but have a normal-sized cache. Good \
+         for browsers, chat, recording and most other work, and for the few games that \
+         gain more from speed than from cache.",
+    );
+}
+
 /// Hover text for the 3D Cache - NZ choice.
 fn explain_nz(ui: &mut Ui, topology: &Topology) {
     let (cache, nz) = (&topology.groups["3dcache"], &topology.groups["3dcache-nz"]);
     let skipped: CpuSet = cache.difference(nz).copied().collect();
-    ui.set_max_width(340.0);
     ui.strong("3D Cache - NZ (non-zero)");
     ui.label(format!(
         "Every 3D Cache core except the first one. The app runs on CPUs {} and stays off {}.",

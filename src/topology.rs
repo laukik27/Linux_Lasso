@@ -57,7 +57,7 @@ impl Topology {
         ))
     }
 
-    fn build(
+    pub fn build(
         online: CpuSet,
         l3: Vec<(CpuSet, u64)>,
         first_core: &CpuSet,
