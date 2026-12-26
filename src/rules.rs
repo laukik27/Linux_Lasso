@@ -12,6 +12,9 @@ pub struct Rule {
     pub app: String,
     /// Core list as typed, so group names survive a move to other hardware.
     pub cores: String,
+    /// Put the app back whenever it ends up outside these cores.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub enforce: bool,
 }
 
 impl Rule {
@@ -74,6 +77,7 @@ impl Rules {
                 return Err(error(&"a rule has no app or no cores"));
             }
             rules.set(app, cores);
+            rules.set_enforce(app, rule.enforce);
         }
         if rules.rules.is_empty() {
             return Err(error(&"it contains no rules"));
@@ -99,6 +103,7 @@ impl Rules {
             let mut current = Self::load(path)?;
             for rule in &self.rules {
                 current.set(&rule.app, &rule.cores);
+                current.set_enforce(&rule.app, rule.enforce);
             }
             current
         };
@@ -111,16 +116,27 @@ impl Rules {
         }
     }
 
-    /// Adds a rule, replacing any existing one for the same app.
+    fn find_mut(&mut self, app: &str) -> Option<&mut Rule> {
+        self.rules.iter_mut().find(|r| same_app(&r.app, app))
+    }
+
+    /// Adds a rule, or changes the cores of the existing one for the same app.
     pub fn set(&mut self, app: &str, cores: &str) {
-        let rule = Rule {
-            app: app.to_string(),
-            cores: cores.to_string(),
-        };
-        match self.rules.iter_mut().find(|r| same_app(&r.app, app)) {
-            Some(existing) => *existing = rule,
-            None => self.rules.push(rule),
+        let (app, cores) = (app.to_string(), cores.to_string());
+        match self.find_mut(&app) {
+            Some(rule) => (rule.app, rule.cores) = (app, cores),
+            None => self.rules.push(Rule {
+                app,
+                cores,
+                enforce: false,
+            }),
         }
+    }
+
+    /// Returns whether there is a rule for the app.
+    pub fn set_enforce(&mut self, app: &str, enforce: bool) -> bool {
+        let rule = self.find_mut(app);
+        rule.map(|r| r.enforce = enforce).is_some()
     }
 
     /// Returns whether a rule was removed.
@@ -190,11 +206,25 @@ mod tests {
         let rule = Rule {
             app: "Game.exe".to_string(),
             cores: "3dcache".to_string(),
+            enforce: false,
         };
         for search in ["", "game", "3D Cache", "3dcache"] {
             assert!(rule.found_by(search), "{search:?}");
         }
         assert!(!rule.found_by("freq"));
+    }
+
+    #[test]
+    fn enforce_is_kept_and_optional() {
+        let mut r: Rules = toml::from_str("[[rule]]\napp='a'\ncores='1'").unwrap();
+        assert!(!r.rules[0].enforce);
+        assert!(!toml::to_string(&r).unwrap().contains("enforce"));
+        assert!(r.set_enforce("A", true));
+        assert!(!r.set_enforce("other", true));
+        r.set("a", "2");
+        assert!(r.rules[0].enforce);
+        let back: Rules = toml::from_str(&toml::to_string(&r).unwrap()).unwrap();
+        assert_eq!(back.rules, r.rules);
     }
 
     #[test]

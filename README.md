@@ -26,6 +26,7 @@ Linux Lasso keeps apps on the CPU cores you choose, and applies that choice agai
 ## Features
 
 - **Saved rules:** always run an app on certain cores. Rules also work for Windows games running through Wine or Proton, using their `.exe` name.
+- **Enforcement:** optionally put an app back whenever it, or another tool, changes its cores.
 - **One-off moves:** move a running app or a single process without saving anything.
 - **Automatic core groups:** 3D Cache, Freq and CCD groups are detected from your system, so you don't need to know the core numbers.
 - **Usage charts:** total CPU use over the last 60 seconds, and the load on each core.
@@ -84,11 +85,11 @@ Open **Linux Lasso** from your app menu, or run `linux-lasso`.
 
 - **Always run on** certain cores, which saves a rule for every process with that name
 - **Move for now to** certain cores, which lasts until the app closes
-- **Remove rule**, if it has one
+- **Enforce rule** or **Remove rule**, if it has one
 
 Click an app with several processes to expand it. Right-clicking one of those processes lets you move only that one.
 
-**Saved rules** lists every rule, including those for apps that aren't running. Click a rule's cores to change them.
+**Saved rules** lists every rule, including those for apps that aren't running. Click a rule's cores to change them, or tick **Enforce** to keep the app on them.
 
 The **Rules** button has the starter rules, import and export.
 
@@ -103,6 +104,7 @@ The **Rules** button has the starter rules, import and export.
 linux-lasso topology                   # show this PC's cores and groups
 linux-lasso add game.exe 3dcache       # save a rule
 linux-lasso add firefox 8-11,24-27     # a rule with specific cores
+linux-lasso enforce game.exe on        # keep it on those cores (or off)
 linux-lasso list                       # show rules and what they match
 linux-lasso remove game.exe            # delete a rule
 linux-lasso pin firefox freq           # move a running app, by name or PID
@@ -120,6 +122,7 @@ Rules are stored in `~/.config/linux-lasso/rules.toml`. You can edit the file by
 [[rule]]
 app = "game.exe"
 cores = "3dcache"
+enforce = true   # optional
 
 [[rule]]
 app = "firefox"
@@ -171,6 +174,14 @@ Starter rules are optional and never change rules you already have.
 
 The watcher checks for new processes once a second and sets their allowed cores with the kernel's `sched_setaffinity` call. This is a hard limit: the app won't run on any other core, whatever the BIOS or the AMD 3D V-Cache driver prefers.
 
+### Enforcing a rule
+
+A rule normally applies once, when the app starts. With enforcement on, the watcher also checks the app every 3 seconds, and moves any thread that may run outside the chosen cores back onto them. Threads the app has arranged within those cores are left alone, and so are processes you moved with **Move for now to** or `linux-lasso pin`.
+
+Turn it on for apps that don't stay on their cores, such as games that set their own or are changed by GameMode. Most apps don't need it.
+
+### Service and window
+
 The service and the window use the same watcher. Only one of them applies rules at a time, and the other takes over if it stops.
 
 Programs started by an app begin on the same cores as that app. This is why a rule for Steam also covers the games it starts, unless a game has its own rule.
@@ -179,14 +190,13 @@ Programs started by an app begin on the same cores as that app. This is why a ru
 
 - Without root, it can only move your own processes, not those of the system or other users.
 - Rules match exact app names. Wildcards and folder paths aren't supported.
-- A rule is applied once per process. If the app or another tool changes the cores later, they are not changed back.
-- GameMode can also pin games to cores, which may conflict with your rules.
+- Unless a rule is enforced, it is applied once per process. If the app or another tool, such as GameMode, changes the cores later, they are not changed back.
 - Removing a rule gives the app all cores back, but programs it had already started may keep the old cores until they restart.
 - It only controls which cores apps use. CPU priority and automatic load balancing like Process Lasso's ProBalance are not included.
 
 ## Troubleshooting
 
-**A rule doesn't seem to work.** Check the **Allowed cores** column while the app runs, or run `linux-lasso list`. If the app isn't matched, its process name may differ from what you expect. Find it under **Running apps**, and right-click it there to make the rule.
+**A rule doesn't seem to work.** Check the **Allowed cores** column while the app runs, or run `linux-lasso list`. If the app isn't matched, its process name may differ from what you expect. Find it under **Running apps**, and right-click it there to make the rule. If the app starts on the right cores but later leaves them, turn on **Enforce**.
 
 **Nothing is applied at all.** Check that the service is running, and look at its log:
 
@@ -220,6 +230,7 @@ cargo fmt
 |---|---|
 | `src/main.rs` | Command line |
 | `src/daemon.rs` | Watcher that applies the rules |
+| `src/moved.rs` | Remembering temporary moves, so enforcement leaves them alone |
 | `src/process.rs` | Finding processes and setting their cores |
 | `src/topology.rs` | Detecting cores and groups |
 | `src/rules.rs` | Loading, saving, importing and exporting rules |

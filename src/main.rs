@@ -4,13 +4,14 @@ mod cpu_defaults;
 mod daemon;
 mod gui;
 mod lasso_menu;
+mod moved;
 mod process;
 mod rules;
 mod rules_view;
 mod stats;
 mod topology;
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use cpu_defaults::CpuDefaults;
 use rules::Rules;
 use std::path::{Path, PathBuf};
@@ -39,6 +40,8 @@ enum Command {
     },
     /// Delete the rule for an app
     Remove { app: String },
+    /// Keep putting an app back if something changes its cores
+    Enforce { app: String, state: Switch },
     /// Show saved rules and the running processes they match
     List,
     /// Move a running app now, without saving a rule
@@ -70,6 +73,12 @@ enum Command {
     },
     /// Watch for apps and apply the saved rules
     Daemon,
+}
+
+#[derive(Clone, Copy, PartialEq, ValueEnum)]
+enum Switch {
+    On,
+    Off,
 }
 
 fn main() -> ExitCode {
@@ -105,6 +114,7 @@ fn run(command: Option<Command>) -> Result<(), String> {
             let mut rules = Rules::load(&path)?;
             rules.set(app, &cores);
             rules.save(&path)?;
+            moved::forget(app)?;
             println!("{app} -> cores {}", format_list(&cpus));
         }
         Command::Remove { app } => {
@@ -114,6 +124,20 @@ fn run(command: Option<Command>) -> Result<(), String> {
             }
             rules.save(&path)?;
             println!("removed the rule for {app}");
+        }
+        Command::Enforce { app, state } => {
+            let mut rules = Rules::load(&path)?;
+            if !rules.set_enforce(&app, state == Switch::On) {
+                return Err(format!("no rule for {app}"));
+            }
+            rules.save(&path)?;
+            match state {
+                Switch::On => {
+                    moved::forget(&app)?;
+                    println!("{app} will be kept on its cores");
+                }
+                Switch::Off => println!("{app} will only be moved when it starts"),
+            }
         }
         Command::List => list(&Rules::load(&path)?)?,
         Command::Pin { target, cores } => pin(&target, &topology.resolve(&cores)?)?,
@@ -184,7 +208,8 @@ fn list(rules: &Rules) -> Result<(), String> {
     }
     let running = running()?;
     for rule in &rules.rules {
-        println!("{} -> {}", rule.app, rule.cores);
+        let note = if rule.enforce { " (enforced)" } else { "" };
+        println!("{} -> {}{note}", rule.app, rule.cores);
         for (pid, _) in running
             .iter()
             .filter(|(_, n)| process::matches(n, &rule.app))
@@ -209,6 +234,7 @@ fn pin(target: &str, cpus: &topology::CpuSet) -> Result<(), String> {
     if pids.is_empty() {
         return Err(format!("{target} is not running"));
     }
+    moved::remember(&pids)?;
     for pid in pids {
         process::set_affinity(pid, cpus).map_err(|e| format!("cannot move pid {pid}: {e}"))?;
         println!("pid {pid} -> cores {}", format_list(cpus));
