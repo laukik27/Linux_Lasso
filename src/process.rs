@@ -85,12 +85,84 @@ pub fn affinity(pid: i32) -> io::Result<CpuSet> {
     }
 }
 
-/// Moves every thread of a process onto `cpus`.
-pub fn set_affinity(pid: i32, cpus: &CpuSet) -> io::Result<()> {
+/// Lowers the priority of every thread to at least this `nice` level.
+pub fn lower_nice(pid: i32, nice: i32) -> io::Result<()> {
+    each_thread(pid, |tid| {
+        let current = unsafe { libc::getpriority(libc::PRIO_PROCESS, tid) };
+        if current >= nice {
+            return Ok(());
+        }
+        set_nice(tid, nice)
+    })
+}
+
+/// Usually refused without root, as Linux does not let users raise priorities.
+pub fn reset_nice(pid: i32) -> io::Result<()> {
+    each_thread(pid, |tid| set_nice(tid, 0))
+}
+
+fn set_nice(tid: u32, nice: i32) -> io::Result<()> {
+    if unsafe { libc::setpriority(libc::PRIO_PROCESS, tid, nice) } == 0 {
+        return Ok(());
+    }
+    match io::Error::last_os_error() {
+        e if e.raw_os_error() == Some(libc::ESRCH) => Ok(()),
+        e => Err(e),
+    }
+}
+
+fn each_thread(pid: i32, f: impl Fn(u32) -> io::Result<()>) -> io::Result<()> {
+    for entry in fs::read_dir(format!("/proc/{pid}/task"))? {
+        if let Some(tid) = entry?.file_name().to_str().and_then(|s| s.parse().ok()) {
+            f(tid)?;
+        }
+    }
+    Ok(())
+}
+
+/// Threads that may run on cores outside `cpus`. An app arranging its threads
+/// within them is fine.
+pub fn threads_outside(pid: i32, cpus: &CpuSet) -> io::Result<Vec<i32>> {
+    let mut outside = Vec::new();
+    for entry in fs::read_dir(format!("/proc/{pid}/task"))? {
+        let tid = entry?.file_name().to_str().and_then(|s| s.parse().ok());
+        // A thread may exit before it is looked at.
+        if let Some(tid) = tid
+            && affinity(tid).is_ok_and(|a| !a.is_subset(cpus))
+        {
+            outside.push(tid);
+        }
+    }
+    Ok(outside)
+}
+
+fn cpu_mask(cpus: &CpuSet) -> libc::cpu_set_t {
     let mut set: libc::cpu_set_t = unsafe { mem::zeroed() };
     for &cpu in cpus {
         unsafe { libc::CPU_SET(cpu, &mut set) };
     }
+    set
+}
+
+/// Moves one thread; one that has just exited is not an error.
+fn move_thread(tid: i32, set: &libc::cpu_set_t) -> io::Result<()> {
+    if unsafe { libc::sched_setaffinity(tid, mem::size_of_val(set), set) } == 0 {
+        return Ok(());
+    }
+    match io::Error::last_os_error() {
+        e if e.raw_os_error() == Some(libc::ESRCH) => Ok(()),
+        e => Err(e),
+    }
+}
+
+pub fn move_threads(tids: &[i32], cpus: &CpuSet) -> io::Result<()> {
+    let set = cpu_mask(cpus);
+    tids.iter().try_for_each(|tid| move_thread(*tid, &set))
+}
+
+/// Moves every thread of a process onto `cpus`.
+pub fn set_affinity(pid: i32, cpus: &CpuSet) -> io::Result<()> {
+    let set = cpu_mask(cpus);
     // Affinity is per thread and inherited at creation, so repeat until a pass
     // finds no thread that was spawned by one we had not moved yet.
     let mut done = HashSet::new();
@@ -104,13 +176,7 @@ pub fn set_affinity(pid: i32, cpus: &CpuSet) -> io::Result<()> {
                 continue;
             }
             found_new = true;
-            if unsafe { libc::sched_setaffinity(tid, mem::size_of_val(&set), &set) } != 0 {
-                let err = io::Error::last_os_error();
-                // A thread exiting mid-scan is fine.
-                if err.raw_os_error() != Some(libc::ESRCH) {
-                    return Err(err);
-                }
-            }
+            move_thread(tid, &set)?;
         }
         if !found_new {
             return Ok(());

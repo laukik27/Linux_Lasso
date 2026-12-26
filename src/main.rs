@@ -4,14 +4,17 @@ mod cpu_defaults;
 mod daemon;
 mod gui;
 mod lasso_menu;
+mod moved;
+mod priority;
 mod process;
 mod rules;
 mod rules_view;
 mod stats;
 mod topology;
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use cpu_defaults::CpuDefaults;
+use priority::Priority;
 use rules::Rules;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -39,6 +42,10 @@ enum Command {
     },
     /// Delete the rule for an app
     Remove { app: String },
+    /// Keep putting an app back if something changes its cores
+    Enforce { app: String, state: Switch },
+    /// Give an app more or less CPU time when others want the same cores
+    Priority { app: String, level: Level },
     /// Show saved rules and the running processes they match
     List,
     /// Move a running app now, without saving a rule
@@ -72,6 +79,19 @@ enum Command {
     Daemon,
 }
 
+#[derive(Clone, Copy, PartialEq, ValueEnum)]
+enum Switch {
+    On,
+    Off,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Level {
+    High,
+    Normal,
+    Low,
+}
+
 fn main() -> ExitCode {
     match run(Cli::parse().command) {
         Ok(()) => ExitCode::SUCCESS,
@@ -97,14 +117,12 @@ fn run(command: Option<Command>) -> Result<(), String> {
             }
         }
         Command::Add { app, cores } => {
-            let app = app.trim();
-            if app.is_empty() || app.contains('/') {
-                return Err("give the executable's name, not a path".to_string());
-            }
+            let app = app_name(&app)?;
             let cpus = topology.resolve(&cores)?;
             let mut rules = Rules::load(&path)?;
             rules.set(app, &cores);
             rules.save(&path)?;
+            moved::forget(app)?;
             println!("{app} -> cores {}", format_list(&cpus));
         }
         Command::Remove { app } => {
@@ -114,6 +132,33 @@ fn run(command: Option<Command>) -> Result<(), String> {
             }
             rules.save(&path)?;
             println!("removed the rule for {app}");
+        }
+        Command::Enforce { app, state } => {
+            let mut rules = Rules::load(&path)?;
+            if !rules.set_enforce(&app, state == Switch::On) {
+                return Err(format!("no rule for {app}"));
+            }
+            rules.save(&path)?;
+            match state {
+                Switch::On => {
+                    moved::forget(&app)?;
+                    println!("{app} will be kept on its cores");
+                }
+                Switch::Off => println!("{app} will only be moved when it starts"),
+            }
+        }
+        Command::Priority { app, level } => {
+            let mut rules = Rules::load(&path)?;
+            let priority = match level {
+                Level::High => Some(Priority::High),
+                Level::Normal => None,
+                Level::Low => Some(Priority::Low),
+            };
+            let app = app_name(&app)?;
+            rules.set_priority(app, priority);
+            rules.save(&path)?;
+            let level = Priority::label(priority).to_lowercase();
+            println!("{app} -> {level} priority");
         }
         Command::List => list(&Rules::load(&path)?)?,
         Command::Pin { target, cores } => pin(&target, &topology.resolve(&cores)?)?,
@@ -133,9 +178,9 @@ fn run(command: Option<Command>) -> Result<(), String> {
             let rules = Rules::read_export(&file)?;
             let total = config_menu::count(rules.rules.len());
             for rule in &rules.rules {
-                if let Err(e) = topology.resolve(&rule.cores) {
+                if let Err(e) = topology.check(rule.cores.as_deref()) {
                     eprintln!(
-                        "warning: the rule for {} will not apply here: {e}",
+                        "warning: the cores for {} will not apply here: {e}",
                         rule.app
                     );
                 }
@@ -177,6 +222,14 @@ fn defaults(path: &Path, topology: &Topology, apply: bool) -> Result<(), String>
     Ok(())
 }
 
+fn app_name(app: &str) -> Result<&str, String> {
+    let app = app.trim();
+    if app.is_empty() || app.contains('/') {
+        return Err("give the executable's name, not a path".to_string());
+    }
+    Ok(app)
+}
+
 fn list(rules: &Rules) -> Result<(), String> {
     if rules.rules.is_empty() {
         println!("no rules yet; add one with `linux-lasso add <app> <cores>`");
@@ -184,7 +237,7 @@ fn list(rules: &Rules) -> Result<(), String> {
     }
     let running = running()?;
     for rule in &rules.rules {
-        println!("{} -> {}", rule.app, rule.cores);
+        println!("{} -> {}", rule.app, rule.summary());
         for (pid, _) in running
             .iter()
             .filter(|(_, n)| process::matches(n, &rule.app))
@@ -209,6 +262,7 @@ fn pin(target: &str, cpus: &topology::CpuSet) -> Result<(), String> {
     if pids.is_empty() {
         return Err(format!("{target} is not running"));
     }
+    moved::remember(&pids)?;
     for pid in pids {
         process::set_affinity(pid, cpus).map_err(|e| format!("cannot move pid {pid}: {e}"))?;
         println!("pid {pid} -> cores {}", format_list(cpus));

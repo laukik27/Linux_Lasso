@@ -26,6 +26,8 @@ Linux Lasso keeps apps on the CPU cores you choose, and applies that choice agai
 ## Features
 
 - **Saved rules:** always run an app on certain cores. Rules also work for Windows games running through Wine or Proton, using their `.exe` name.
+- **Enforcement:** optionally put an app back whenever it, or another tool, changes its cores.
+- **CPU priority:** give an app more CPU time when others want the same cores, or make it step back.
 - **One-off moves:** move a running app or a single process without saving anything.
 - **Automatic core groups:** 3D Cache, Freq and CCD groups are detected from your system, so you don't need to know the core numbers.
 - **Usage charts:** total CPU use over the last 60 seconds, and the load on each core.
@@ -36,7 +38,7 @@ Linux Lasso keeps apps on the CPU cores you choose, and applies that choice agai
 
 ## Requirements
 
-- Linux with systemd for the included background service. Without systemd, you can start `linux-lasso daemon` another way.
+- Linux with systemd for the included background service and for CPU priority. Without systemd, you can start `linux-lasso daemon` another way, but most of the priority feature won't work.
 - [Rust](https://rustup.rs) 1.95 or newer and a C compiler such as `gcc`, to build it.
 - A Wayland or X11 desktop with OpenGL, for the window.
 - A desktop portal such as `xdg-desktop-portal`, for the import and export file dialogs. Most desktops include one.
@@ -84,11 +86,12 @@ Open **Linux Lasso** from your app menu, or run `linux-lasso`.
 
 - **Always run on** certain cores, which saves a rule for every process with that name
 - **Move for now to** certain cores, which lasts until the app closes
-- **Remove rule**, if it has one
+- Set its **Priority** to High, Normal or Low, which is saved as a rule too
+- **Enforce cores** or **Remove rule**, if it has a rule
 
 Click an app with several processes to expand it. Right-clicking one of those processes lets you move only that one.
 
-**Saved rules** lists every rule, including those for apps that aren't running. Click a rule's cores to change them.
+**Saved rules** lists every rule, including those for apps that aren't running. Click a rule's cores or priority to change them, or tick **Enforce** to keep the app on them.
 
 The **Rules** button has the starter rules, import and export.
 
@@ -103,6 +106,8 @@ The **Rules** button has the starter rules, import and export.
 linux-lasso topology                   # show this PC's cores and groups
 linux-lasso add game.exe 3dcache       # save a rule
 linux-lasso add firefox 8-11,24-27     # a rule with specific cores
+linux-lasso enforce game.exe on        # keep it on those cores (or off)
+linux-lasso priority game.exe high     # high, normal or low
 linux-lasso list                       # show rules and what they match
 linux-lasso remove game.exe            # delete a rule
 linux-lasso pin firefox freq           # move a running app, by name or PID
@@ -120,13 +125,19 @@ Rules are stored in `~/.config/linux-lasso/rules.toml`. You can edit the file by
 [[rule]]
 app = "game.exe"
 cores = "3dcache"
+enforce = true      # optional
+priority = "high"   # optional, "high" or "low"
 
 [[rule]]
 app = "firefox"
 cores = "freq"
+
+[[rule]]
+app = "backup-tool"
+priority = "low"    # cores can be left out
 ```
 
-If several rules match the same process, the first one in the file is used. Each import first saves your previous rules as `rules.toml.bak`.
+If several rules match the same process, the first one in the file is used. Each import first saves your previous rules as `rules.toml.bak`. Versions from before CPU priority was added can't read files that use it.
 
 ## Core groups
 
@@ -171,6 +182,30 @@ Starter rules are optional and never change rules you already have.
 
 The watcher checks for new processes once a second and sets their allowed cores with the kernel's `sched_setaffinity` call. This is a hard limit: the app won't run on any other core, whatever the BIOS or the AMD 3D V-Cache driver prefers.
 
+### Enforcing a rule
+
+A rule normally applies once, when the app starts. With enforcement on, the watcher also checks the app every 3 seconds, and moves any thread that may run outside the chosen cores back onto them. Threads the app has arranged within those cores are left alone, and so are processes you moved with **Move for now to** or `linux-lasso pin`.
+
+Turn it on for apps that don't stay on their cores, such as games that set their own or are changed by GameMode. Most apps don't need it.
+
+### CPU priority
+
+Priority only matters when apps compete for the same cores. A low-priority app still runs at full speed when nothing else needs the CPU.
+
+Linux desktops usually put each app in its own systemd group, and the usual `nice` setting has little or no effect between groups. Linux Lasso therefore changes the CPU weight of the app's whole group, which needs no root access:
+
+| Priority | CPU weight |
+|---|---|
+| High | 1000 |
+| Normal | The system's default, usually 100 |
+| Low | 20 |
+
+The watcher checks the weights every 3 seconds, because desktops such as KDE Plasma change them when you switch windows.
+
+Programs started by an app usually share its group, so they also share its priority. For example, High for a game started from Steam raises Steam as well. Low is more careful: if the app isn't the main one in its group, only that app is lowered, using `nice`.
+
+### Service and window
+
 The service and the window use the same watcher. Only one of them applies rules at a time, and the other takes over if it stops.
 
 Programs started by an app begin on the same cores as that app. This is why a rule for Steam also covers the games it starts, unless a game has its own rule.
@@ -179,14 +214,16 @@ Programs started by an app begin on the same cores as that app. This is why a ru
 
 - Without root, it can only move your own processes, not those of the system or other users.
 - Rules match exact app names. Wildcards and folder paths aren't supported.
-- A rule is applied once per process. If the app or another tool changes the cores later, they are not changed back.
-- GameMode can also pin games to cores, which may conflict with your rules.
+- Unless a rule is enforced, it is applied once per process. If the app or another tool, such as GameMode, changes the cores later, they are not changed back.
 - Removing a rule gives the app all cores back, but programs it had already started may keep the old cores until they restart.
-- It only controls which cores apps use. CPU priority and automatic load balancing like Process Lasso's ProBalance are not included.
+- High priority only works for apps that have their own systemd group with CPU control, which leaves out parts of the desktop itself.
+- An app lowered with `nice` keeps its low priority until it restarts, even if you change the rule, because Linux doesn't let users raise it again.
+- If you stop the service, priorities already set stay until the app closes or the service runs again.
+- Automatic load balancing like Process Lasso's ProBalance is not included.
 
 ## Troubleshooting
 
-**A rule doesn't seem to work.** Check the **Allowed cores** column while the app runs, or run `linux-lasso list`. If the app isn't matched, its process name may differ from what you expect. Find it under **Running apps**, and right-click it there to make the rule.
+**A rule doesn't seem to work.** Check the **Allowed cores** column while the app runs, or run `linux-lasso list`. If the app isn't matched, its process name may differ from what you expect. Find it under **Running apps**, and right-click it there to make the rule. If the app starts on the right cores but later leaves them, turn on **Enforce**.
 
 **Nothing is applied at all.** Check that the service is running, and look at its log:
 
@@ -220,7 +257,9 @@ cargo fmt
 |---|---|
 | `src/main.rs` | Command line |
 | `src/daemon.rs` | Watcher that applies the rules |
+| `src/moved.rs` | Remembering temporary moves, so enforcement leaves them alone |
 | `src/process.rs` | Finding processes and setting their cores |
+| `src/priority.rs` | Setting CPU priority |
 | `src/topology.rs` | Detecting cores and groups |
 | `src/rules.rs` | Loading, saving, importing and exporting rules |
 | `src/cpu_defaults.rs` | Defaults and starter rules for known CPUs |

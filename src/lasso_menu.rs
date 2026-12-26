@@ -1,5 +1,7 @@
 //! Lassoing a process from the window: the right-click menu and core picker.
 
+use crate::moved;
+use crate::priority::Priority;
 use crate::process;
 use crate::rules::{Rule, Rules};
 use crate::topology::{CpuSet, Topology, format_list, label};
@@ -36,6 +38,11 @@ pub enum Action {
     Lasso(Scope, String),
     OpenPicker(Scope),
     RemoveRule,
+    /// Turn enforcement of the saved rule on or off.
+    Enforce(bool),
+    Priority(Option<Priority>),
+    /// Drop the cores from the saved rule but keep the rest.
+    ClearCores,
 }
 
 impl Target {
@@ -58,7 +65,7 @@ impl Target {
             app: rule.app.clone(),
             names: vec![rule.app.clone()],
             controllable: true,
-            cores: topology.resolve(&rule.cores).ok(),
+            cores: rule.cores.as_ref().and_then(|c| topology.resolve(c).ok()),
             rule: Some(rule.clone()),
         }
     }
@@ -94,6 +101,7 @@ impl Target {
                 let mut rules = Rules::load(path)?;
                 rules.set(&self.app, cores);
                 rules.save(path)?;
+                moved::forget(&self.app)?;
                 Ok(format!("{} will always run on cores {list}", self.app))
             }
             Scope::Once => match self.pid {
@@ -109,6 +117,7 @@ impl Target {
         if !names.iter().any(|n| self.names.contains(n)) {
             return Err(format!("{} has exited", self.name));
         }
+        moved::remember(&[pid])?;
         process::set_affinity(pid, cpus).map_err(|e| format!("cannot move {}: {e}", self.name))?;
         let list = format_list(cpus);
         Ok(format!("Moved {} (PID {pid}) to cores {list}", self.name))
@@ -116,12 +125,12 @@ impl Target {
 
     /// Looks the processes up again, as they come and go while the menu is open.
     fn move_app(&self, cpus: &CpuSet) -> Outcome {
-        let pids = process::controllable_pids().map_err(|e| format!("cannot read /proc: {e}"))?;
+        let mut pids =
+            process::controllable_pids().map_err(|e| format!("cannot read /proc: {e}"))?;
+        pids.retain(|pid| process::display_name(&process::names(*pid)) == self.name);
+        moved::remember(&pids)?;
         let mut moved = 0;
         for pid in pids {
-            if process::display_name(&process::names(pid)) != self.name {
-                continue;
-            }
             match process::set_affinity(pid, cpus) {
                 Ok(()) => moved += 1,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -138,6 +147,35 @@ impl Target {
         ))
     }
 
+    pub fn set_enforce(&self, enforce: bool, path: &Path) -> Outcome {
+        let mut rules = Rules::load(path)?;
+        if !rules.set_enforce(&self.app, enforce) {
+            return Err(format!("no rule for {}", self.app));
+        }
+        rules.save(path)?;
+        if enforce {
+            moved::forget(&self.app)?;
+            Ok(format!("{} will be kept on its cores", self.app))
+        } else {
+            Ok(format!("{} will only be moved when it starts", self.app))
+        }
+    }
+
+    pub fn set_priority(&self, priority: Option<Priority>, path: &Path) -> Outcome {
+        let mut rules = Rules::load(path)?;
+        rules.set_priority(&self.app, priority);
+        rules.save(path)?;
+        let level = Priority::label(priority).to_lowercase();
+        Ok(format!("{} will always have {level} priority", self.app))
+    }
+
+    pub fn clear_cores(&self, path: &Path) -> Outcome {
+        let mut rules = Rules::load(path)?;
+        rules.clear_cores(&self.app);
+        rules.save(path)?;
+        Ok(format!("{} can use any core again", self.app))
+    }
+
     pub fn remove_rule(&self, path: &Path) -> Outcome {
         let mut rules = Rules::load(path)?;
         rules.remove(&self.app);
@@ -148,6 +186,9 @@ impl Target {
 
 /// A message for the user: what was done, or why it failed.
 pub type Outcome = Result<String, String>;
+
+pub const ENFORCE_HINT: &str = "Keeps checking the app and puts it back if the app itself or \
+    another tool, such as GameMode, changes its cores. Moving it for now still works.";
 
 /// `games` is the core group to mark as recommended for games, if any.
 pub fn show(
@@ -167,7 +208,7 @@ pub fn show(
         return None;
     }
     if let Some(rule) = &target.rule {
-        ui.weak(format!("Always runs on {}", label(&rule.cores)));
+        ui.weak(format!("Rule: {}", rule.summary()));
     }
     ui.separator();
     for (scope, label) in [
@@ -178,14 +219,47 @@ pub fn show(
             action = action.take().or(core_choices(ui, topology, games, scope));
         });
     }
-    if target.rule.is_some() {
+    ui.menu_button("Priority", |ui| {
+        let current = target.rule.as_ref().and_then(|r| r.priority);
+        action = action.take().or(priority_choices(ui, current));
+    });
+    if let Some(rule) = &target.rule {
         ui.separator();
+        let mut enforce = rule.enforce;
+        let tick = egui::Checkbox::new(&mut enforce, "Enforce cores");
+        let tick = ui.add_enabled(rule.cores.is_some(), tick);
+        if tick.on_hover_text(ENFORCE_HINT).changed() {
+            action = Some(Action::Enforce(enforce));
+        }
         if ui.button("Remove rule").clicked() {
             action = Some(Action::RemoveRule);
         }
     }
     if action.is_some() {
         ui.close();
+    }
+    action
+}
+
+pub fn priority_choices(ui: &mut Ui, current: Option<Priority>) -> Option<Action> {
+    let mut action = None;
+    for (priority, hint) in [
+        (
+            Some(Priority::High),
+            "Gets most of the CPU time when other apps want the same cores. Programs it \
+             started, or was started with, such as a game and Steam, are raised together.",
+        ),
+        (None, "Shares the CPU equally with other apps."),
+        (
+            Some(Priority::Low),
+            "Steps back when other apps want the same cores, and still runs at full speed \
+             when they don't.",
+        ),
+    ] {
+        let choice = ui.selectable_label(current == priority, Priority::label(priority));
+        if choice.on_hover_text(hint).clicked() {
+            action = Some(Action::Priority(priority));
+        }
     }
     action
 }

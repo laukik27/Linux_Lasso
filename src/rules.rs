@@ -1,24 +1,52 @@
 //! Saved rules, stored as TOML in the user's config directory.
 
+use crate::priority::Priority;
 use crate::topology::label;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::{env, fs, io};
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Rule {
     /// Executable name, matched case-insensitively.
     pub app: String,
     /// Core list as typed, so group names survive a move to other hardware.
-    pub cores: String,
+    /// None leaves the cores alone, for a rule that only sets the priority.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cores: Option<String>,
+    /// Put the app back whenever it ends up outside these cores.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub enforce: bool,
+    /// None is normal priority.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<Priority>,
 }
 
 impl Rule {
-    /// Whether a search finds it, by part of its app or cores.
+    fn does_nothing(&self) -> bool {
+        self.cores.is_none() && self.priority.is_none()
+    }
+
+    pub fn cores_label(&self) -> String {
+        self.cores.as_deref().map_or("Any".to_string(), label)
+    }
+
+    /// What it does, in a few words.
+    pub fn summary(&self) -> String {
+        let mut parts = Vec::new();
+        parts.extend(self.cores.as_deref().map(label));
+        parts.extend(self.enforce.then(|| "enforced".to_string()));
+        let priority = |p| format!("{} priority", Priority::label(Some(p)));
+        parts.extend(self.priority.map(priority));
+        parts.join(", ")
+    }
+
+    /// Whether a search finds it, by part of its app, cores or priority.
     pub fn found_by(&self, search: &str) -> bool {
         let search = search.trim().to_lowercase();
-        let texts = [&self.app, &self.cores, &label(&self.cores)];
+        let cores = self.cores.clone().unwrap_or_default();
+        let texts = [&self.app, &cores, &self.summary()];
         texts.iter().any(|t| t.to_lowercase().contains(&search))
     }
 }
@@ -69,11 +97,13 @@ impl Rules {
             .map_err(|e| error(&format!("not a valid rules file ({})", e.message())))?;
         let mut rules = Self::default();
         for rule in &read.rules {
-            let (app, cores) = (rule.app.trim(), rule.cores.trim());
-            if app.is_empty() || cores.is_empty() {
-                return Err(error(&"a rule has no app or no cores"));
+            let mut rule = rule.clone();
+            rule.app = rule.app.trim().to_string();
+            rule.cores = rule.cores.filter(|c| !c.trim().is_empty());
+            if rule.app.is_empty() || rule.does_nothing() {
+                return Err(error(&"a rule has no app, or neither cores nor a priority"));
             }
-            rules.set(app, cores);
+            rules.put(rule);
         }
         if rules.rules.is_empty() {
             return Err(error(&"it contains no rules"));
@@ -97,8 +127,8 @@ impl Rules {
             self
         } else {
             let mut current = Self::load(path)?;
-            for rule in &self.rules {
-                current.set(&rule.app, &rule.cores);
+            for rule in self.rules {
+                current.put(rule);
             }
             current
         };
@@ -111,16 +141,46 @@ impl Rules {
         }
     }
 
+    fn find_mut(&mut self, app: &str) -> Option<&mut Rule> {
+        self.rules.iter_mut().find(|r| same_app(&r.app, app))
+    }
+
     /// Adds a rule, replacing any existing one for the same app.
-    pub fn set(&mut self, app: &str, cores: &str) {
-        let rule = Rule {
-            app: app.to_string(),
-            cores: cores.to_string(),
-        };
-        match self.rules.iter_mut().find(|r| same_app(&r.app, app)) {
+    fn put(&mut self, rule: Rule) {
+        match self.find_mut(&rule.app) {
             Some(existing) => *existing = rule,
             None => self.rules.push(rule),
         }
+    }
+
+    /// Changes the app's rule, adding one if needed and dropping it if there
+    /// is nothing left in it.
+    fn change(&mut self, app: &str, change: impl FnOnce(&mut Rule)) {
+        let existing = self.find_mut(app).cloned();
+        let mut rule = existing.unwrap_or_default();
+        rule.app = app.to_string();
+        change(&mut rule);
+        self.put(rule);
+        self.rules.retain(|r| !r.does_nothing());
+    }
+
+    /// Sets the app's cores, keeping the rest of its rule.
+    pub fn set(&mut self, app: &str, cores: &str) {
+        self.change(app, |r| r.cores = Some(cores.to_string()));
+    }
+
+    pub fn clear_cores(&mut self, app: &str) {
+        self.change(app, |r| (r.cores, r.enforce) = (None, false));
+    }
+
+    pub fn set_priority(&mut self, app: &str, priority: Option<Priority>) {
+        self.change(app, |r| r.priority = priority);
+    }
+
+    /// Returns whether there is a rule for the app.
+    pub fn set_enforce(&mut self, app: &str, enforce: bool) -> bool {
+        let rule = self.find_mut(app);
+        rule.map(|r| r.enforce = enforce).is_some()
     }
 
     /// Returns whether a rule was removed.
@@ -145,7 +205,7 @@ mod tests {
         r.set("Game.exe", "vcache");
         r.set("game.exe", "0-3");
         assert_eq!(r.rules.len(), 1);
-        assert_eq!(r.rules[0].cores, "0-3");
+        assert_eq!(r.rules[0].cores.as_deref(), Some("0-3"));
         assert!(r.remove("GAME.EXE"));
         assert!(!r.remove("game.exe"));
     }
@@ -178,7 +238,12 @@ mod tests {
         assert_eq!(backup.rules, old.rules);
         assert_eq!(import(true), rules(&[("a", "freq"), ("b", "0-3")]).rules);
 
-        for bad in ["", "nonsense[", "[[rule]]\napp=' '\ncores='1'"] {
+        for bad in [
+            "",
+            "nonsense[",
+            "[[rule]]\napp=' '\ncores='1'",
+            "[[rule]]\napp='a'",
+        ] {
             fs::write(&file, bad).unwrap();
             assert!(Rules::read_export(&file).is_err(), "{bad:?}");
         }
@@ -189,12 +254,43 @@ mod tests {
     fn search_covers_app_and_cores() {
         let rule = Rule {
             app: "Game.exe".to_string(),
-            cores: "3dcache".to_string(),
+            cores: Some("3dcache".to_string()),
+            priority: Some(Priority::High),
+            ..Default::default()
         };
-        for search in ["", "game", "3D Cache", "3dcache"] {
+        for search in ["", "game", "3D Cache", "3dcache", "high"] {
             assert!(rule.found_by(search), "{search:?}");
         }
         assert!(!rule.found_by("freq"));
+    }
+
+    #[test]
+    fn enforce_is_kept_and_optional() {
+        let mut r: Rules = toml::from_str("[[rule]]\napp='a'\ncores='1'").unwrap();
+        assert!(!r.rules[0].enforce);
+        assert!(!toml::to_string(&r).unwrap().contains("enforce"));
+        assert!(r.set_enforce("A", true));
+        assert!(!r.set_enforce("other", true));
+        r.set("a", "2");
+        assert!(r.rules[0].enforce);
+        let back: Rules = toml::from_str(&toml::to_string(&r).unwrap()).unwrap();
+        assert_eq!(back.rules, r.rules);
+    }
+
+    #[test]
+    fn cores_and_priority_are_independent() {
+        let mut r = Rules::default();
+        r.set_priority("a", Some(Priority::Low));
+        assert_eq!(r.rules[0].cores, None);
+        r.set("A", "1");
+        assert_eq!(r.rules[0].priority, Some(Priority::Low));
+        let text = toml::to_string(&r).unwrap();
+        assert!(text.contains("priority = \"low\""), "{text}");
+        assert_eq!(toml::from_str::<Rules>(&text).unwrap().rules, r.rules);
+        r.clear_cores("a");
+        assert_eq!(r.rules.len(), 1);
+        r.set_priority("a", None);
+        assert!(r.rules.is_empty());
     }
 
     #[test]
