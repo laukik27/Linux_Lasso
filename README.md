@@ -1,1 +1,244 @@
+# Linux Lasso
+
 Process Lasso, but for Linux!
+
+Linux Lasso keeps apps on the CPU cores you choose, and applies that choice again every time they start. It was made with AMD Ryzen X3D CPUs in mind, where games usually run best on the cores with 3D V-Cache and everything else can stay out of their way.
+
+> [!WARNING]
+> **Use at your own risk.** This project was built partly with the help of Claude, an AI assistant by Anthropic. Treat all code here with caution, and review it before you run it. It is provided as is, without warranty of any kind, and the author is not responsible for any problems, damage or data loss that come from using it.
+
+## Contents
+
+- [Features](#features)
+- [Requirements](#requirements)
+- [Installation](#installation)
+- [Using the window](#using-the-window)
+- [Using the command line](#using-the-command-line)
+- [Core groups](#core-groups)
+- [How it works](#how-it-works)
+- [Limitations](#limitations)
+- [Troubleshooting](#troubleshooting)
+- [Uninstalling](#uninstalling)
+- [Development](#development)
+- [License](#license)
+- [Disclaimer](#disclaimer)
+
+## Features
+
+- **Saved rules:** always run an app on certain cores. Rules also work for Windows games running through Wine or Proton, using their `.exe` name.
+- **One-off moves:** move a running app or a single process without saving anything.
+- **Automatic core groups:** 3D Cache, Freq and CCD groups are detected from your system, so you don't need to know the core numbers.
+- **Usage charts:** total CPU use over the last 60 seconds, and the load on each core.
+- **Grouped app list:** one row per app with its total CPU use, which expands to show each process. You can sort and search it.
+- **Starter rules:** suggested rules for game launchers and everyday apps on supported CPUs.
+- **Import and export:** back up your rules or copy them to another PC.
+- **Background service:** applies your rules without the window open.
+
+## Requirements
+
+- Linux with systemd for the included background service. Without systemd, you can start `linux-lasso daemon` another way.
+- [Rust](https://rustup.rs) 1.95 or newer and a C compiler such as `gcc`, to build it.
+- A Wayland or X11 desktop with OpenGL, for the window.
+- A desktop portal such as `xdg-desktop-portal`, for the import and export file dialogs. Most desktops include one.
+
+It has only been tested on a Ryzen 9 9950X3D running Nobara with KDE Plasma. Other CPUs and distros may work, but nobody has confirmed it yet.
+
+## Installation
+
+There are no ready-made packages yet, so you build it from source:
+
+```bash
+git clone https://github.com/laukik27/Linux_Lasso.git
+cd Linux_Lasso
+cargo build --release
+```
+
+Install the program and its app menu entry for your user:
+
+```bash
+install -Dm755 target/release/linux-lasso ~/.local/bin/linux-lasso
+install -Dm644 contrib/linux-lasso.desktop ~/.local/share/applications/linux-lasso.desktop
+```
+
+`~/.local/bin` must be on your `PATH`, or the app menu entry won't work.
+
+Then turn on the background service, so your rules apply from the moment you log in:
+
+```bash
+install -Dm644 contrib/linux-lasso.service ~/.config/systemd/user/linux-lasso.service
+systemctl --user daemon-reload
+systemctl --user enable --now linux-lasso
+```
+
+To update later, run `git pull`, then build and install the program again, and restart the service:
+
+```bash
+systemctl --user restart linux-lasso
+```
+
+## Using the window
+
+Open **Linux Lasso** from your app menu, or run `linux-lasso`.
+
+**Running apps** lists what is running now. Right-click an app to:
+
+- **Always run on** certain cores, which saves a rule for every process with that name
+- **Move for now to** certain cores, which lasts until the app closes
+- **Remove rule**, if it has one
+
+Click an app with several processes to expand it. Right-clicking one of those processes lets you move only that one.
+
+**Saved rules** lists every rule, including those for apps that aren't running. Click a rule's cores to change them.
+
+The **Rules** button has the starter rules, import and export.
+
+| Shortcut | Action |
+|---|---|
+| `Ctrl+F` | Search |
+| `Esc` | Clear the search |
+
+## Using the command line
+
+```bash
+linux-lasso topology                   # show this PC's cores and groups
+linux-lasso add game.exe 3dcache       # save a rule
+linux-lasso add firefox 8-11,24-27     # a rule with specific cores
+linux-lasso list                       # show rules and what they match
+linux-lasso remove game.exe            # delete a rule
+linux-lasso pin firefox freq           # move a running app, by name or PID
+linux-lasso export rules.toml          # back up your rules
+linux-lasso import rules.toml          # add rules from a file
+linux-lasso import --replace rules.toml   # replace all rules instead
+linux-lasso defaults                   # show the defaults for this CPU
+linux-lasso defaults --apply           # add starter rules for apps it finds
+linux-lasso daemon                     # apply rules without a window
+```
+
+Rules are stored in `~/.config/linux-lasso/rules.toml`. You can edit the file by hand, and changes apply within a second or two:
+
+```toml
+[[rule]]
+app = "game.exe"
+cores = "3dcache"
+
+[[rule]]
+app = "firefox"
+cores = "freq"
+```
+
+If several rules match the same process, the first one in the file is used. Each import first saves your previous rules as `rules.toml.bak`.
+
+## Core groups
+
+Only the groups that apply to your CPU are available. Run `linux-lasso topology` to see yours.
+
+| In the window | In commands | Cores |
+|---|---|---|
+| 3D Cache | `3dcache` | The ones with the larger L3 cache |
+| 3D Cache - NZ | `3dcache-nz` | The same, without the first physical core |
+| Freq | `freq` | The ones without 3D V-Cache, which reach higher clock speeds |
+| CCD0, CCD1, ... | `ccd0`, `ccd1`, ... | Cores that share an L3 cache |
+| P-cores, E-cores | `pcores`, `ecores` | Intel hybrid core types (untested) |
+| All cores | `all` | Every core |
+
+You can also use core numbers and ranges such as `0-3,16`, or combine them with groups, as in `freq,0`.
+
+### Why "NZ"?
+
+NZ stands for "non-zero". Some games have better 1% lows when they stay off the first core, where Windows tends to run background work. Linux usually spreads that work out more evenly, and the game gets one core less, so compare both options for each game.
+
+### Linux numbers cores differently from Windows
+
+Guides written for Windows often use other core numbers. For example, on a Ryzen 9 9950X3D:
+
+| | Windows | Linux |
+|---|---|---|
+| 3D Cache | 0-15 | 0-7, 16-23 |
+| Freq | 16-31 | 8-15, 24-31 |
+| First core | 0-1 | 0, 16 |
+
+### Supported CPU defaults
+
+The Ryzen 9 7900X3D, 7950X3D, 9900X3D and 9950X3D have built-in defaults. On these, the app:
+
+- checks that the detected cores match what the CPU should have
+- marks 3D Cache as best for games
+- offers starter rules, which put game launchers on 3D Cache and everyday apps such as browsers on Freq
+
+Starter rules are optional and never change rules you already have.
+
+## How it works
+
+The watcher checks for new processes once a second and sets their allowed cores with the kernel's `sched_setaffinity` call. This is a hard limit: the app won't run on any other core, whatever the BIOS or the AMD 3D V-Cache driver prefers.
+
+The service and the window use the same watcher. Only one of them applies rules at a time, and the other takes over if it stops.
+
+Programs started by an app begin on the same cores as that app. This is why a rule for Steam also covers the games it starts, unless a game has its own rule.
+
+## Limitations
+
+- Without root, it can only move your own processes, not those of the system or other users.
+- Rules match exact app names. Wildcards and folder paths aren't supported.
+- A rule is applied once per process. If the app or another tool changes the cores later, they are not changed back.
+- GameMode can also pin games to cores, which may conflict with your rules.
+- Removing a rule gives the app all cores back, but programs it had already started may keep the old cores until they restart.
+- It only controls which cores apps use. CPU priority and automatic load balancing like Process Lasso's ProBalance are not included.
+
+## Troubleshooting
+
+**A rule doesn't seem to work.** Check the **Allowed cores** column while the app runs, or run `linux-lasso list`. If the app isn't matched, its process name may differ from what you expect. Find it under **Running apps**, and right-click it there to make the rule.
+
+**Nothing is applied at all.** Check that the service is running, and look at its log:
+
+```bash
+systemctl --user status linux-lasso
+journalctl --user -u linux-lasso -f
+```
+
+**"Unusual core layout" is shown.** The detected cores don't match what your CPU normally has. Some may be turned off in the BIOS. Rules still work, but the built-in defaults aren't offered.
+
+## Uninstalling
+
+```bash
+systemctl --user disable --now linux-lasso
+rm ~/.config/systemd/user/linux-lasso.service
+rm ~/.local/share/applications/linux-lasso.desktop
+rm ~/.local/bin/linux-lasso
+```
+
+Your rules stay in `~/.config/linux-lasso`. Delete that folder too if you don't want to keep them. Apps that are still running keep their current cores until you restart them.
+
+## Development
+
+```bash
+cargo test
+cargo clippy --all-targets -- -D warnings
+cargo fmt
+```
+
+| File | Purpose |
+|---|---|
+| `src/main.rs` | Command line |
+| `src/daemon.rs` | Watcher that applies the rules |
+| `src/process.rs` | Finding processes and setting their cores |
+| `src/topology.rs` | Detecting cores and groups |
+| `src/rules.rs` | Loading, saving, importing and exporting rules |
+| `src/cpu_defaults.rs` | Defaults and starter rules for known CPUs |
+| `src/stats.rs` | CPU use per core and per app |
+| `src/gui.rs` | Main window |
+| `src/charts.rs`, `src/lasso_menu.rs`, `src/rules_view.rs`, `src/config_menu.rs` | Parts of the window |
+| `contrib/` | systemd service and app menu entry |
+
+Bug reports are welcome. Please include your CPU model, your distro and the output of `linux-lasso topology`.
+
+## License
+
+Linux Lasso is available under the [MIT License](LICENSE).
+
+## Disclaimer
+
+Parts of this project were written with Claude, an AI assistant by Anthropic. AI-written code can contain mistakes that are easy to miss, so use it with caution and review it yourself before relying on it.
+
+The software is provided "as is", without warranty of any kind. You use it entirely at your own risk. The author is not responsible or liable for any issues, damage, data loss or other consequences that come from using it.
+
+Linux Lasso is an independent project. It is not affiliated with or endorsed by Bitsum, the makers of Process Lasso, or by AMD or Anthropic.
