@@ -1,0 +1,141 @@
+mod daemon;
+mod gui;
+mod lasso_menu;
+mod process;
+mod rules;
+mod stats;
+mod topology;
+
+use clap::{Parser, Subcommand};
+use rules::Rules;
+use std::process::ExitCode;
+use std::sync::atomic::AtomicBool;
+use topology::{Topology, format_list};
+
+/// Linux Lasso: keep apps on the CPU cores you choose. Opens the window when run without a command.
+#[derive(Parser)]
+#[command(name = "linux-lasso", version)]
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Show this machine's cores and the group names you can use
+    Topology,
+    /// Save a rule, e.g. `linux-lasso add game.exe 3dcache`
+    Add {
+        /// Executable name, e.g. firefox or game.exe
+        app: String,
+        /// Cores, ranges or groups, e.g. 0-7,16-23 or 3dcache
+        cores: String,
+    },
+    /// Delete the rule for an app
+    Remove { app: String },
+    /// Show saved rules and the running processes they match
+    List,
+    /// Move a running app now, without saving a rule
+    Pin {
+        /// Executable name or PID
+        target: String,
+        /// Cores, ranges or groups
+        cores: String,
+    },
+    /// Watch for apps and apply the saved rules
+    Daemon,
+}
+
+fn main() -> ExitCode {
+    match run(Cli::parse().command) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(command: Option<Command>) -> Result<(), String> {
+    let topology = Topology::detect()?;
+    let path = Rules::path()?;
+    let Some(command) = command else {
+        return gui::run(path, topology);
+    };
+    match command {
+        Command::Topology => {
+            for (name, cpus) in &topology.groups {
+                let l3 = topology.l3.iter().find(|(c, _)| c == cpus);
+                let note = l3.map_or(String::new(), |(_, kib)| format!("  {} MB L3", kib / 1024));
+                println!("{name:<8} {}{note}", format_list(cpus));
+            }
+        }
+        Command::Add { app, cores } => {
+            let app = app.trim();
+            if app.is_empty() || app.contains('/') {
+                return Err("give the executable's name, not a path".to_string());
+            }
+            let cpus = topology.resolve(&cores)?;
+            let mut rules = Rules::load(&path)?;
+            rules.set(app, &cores);
+            rules.save(&path)?;
+            println!("{app} -> cores {}", format_list(&cpus));
+        }
+        Command::Remove { app } => {
+            let mut rules = Rules::load(&path)?;
+            if !rules.remove(&app) {
+                return Err(format!("no rule for {app}"));
+            }
+            rules.save(&path)?;
+            println!("removed the rule for {app}");
+        }
+        Command::List => list(&Rules::load(&path)?)?,
+        Command::Pin { target, cores } => pin(&target, &topology.resolve(&cores)?)?,
+        Command::Daemon => daemon::run(&path, &topology, &AtomicBool::new(false))?,
+    }
+    Ok(())
+}
+
+fn list(rules: &Rules) -> Result<(), String> {
+    if rules.rules.is_empty() {
+        println!("no rules yet; add one with `linux-lasso add <app> <cores>`");
+        return Ok(());
+    }
+    let running = running()?;
+    for rule in &rules.rules {
+        println!("{} -> {}", rule.app, rule.cores);
+        for (pid, _) in running
+            .iter()
+            .filter(|(_, n)| process::matches(n, &rule.app))
+        {
+            if let Ok(cpus) = process::affinity(*pid) {
+                println!("  pid {pid} on cores {}", format_list(&cpus));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn pin(target: &str, cpus: &topology::CpuSet) -> Result<(), String> {
+    let pids: Vec<i32> = match target.parse() {
+        Ok(pid) => vec![pid],
+        Err(_) => running()?
+            .into_iter()
+            .filter(|(_, names)| process::matches(names, target))
+            .map(|(pid, _)| pid)
+            .collect(),
+    };
+    if pids.is_empty() {
+        return Err(format!("{target} is not running"));
+    }
+    for pid in pids {
+        process::set_affinity(pid, cpus).map_err(|e| format!("cannot move pid {pid}: {e}"))?;
+        println!("pid {pid} -> cores {}", format_list(cpus));
+    }
+    Ok(())
+}
+
+fn running() -> Result<Vec<(i32, Vec<String>)>, String> {
+    let pids = process::controllable_pids().map_err(|e| format!("cannot read /proc: {e}"))?;
+    Ok(pids.into_iter().map(|p| (p, process::names(p))).collect())
+}
