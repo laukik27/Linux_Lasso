@@ -1,5 +1,6 @@
 mod charts;
 mod config_menu;
+mod cpu_defaults;
 mod daemon;
 mod gui;
 mod lasso_menu;
@@ -9,8 +10,9 @@ mod stats;
 mod topology;
 
 use clap::{Parser, Subcommand};
+use cpu_defaults::CpuDefaults;
 use rules::Rules;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::AtomicBool;
 use topology::{Topology, format_list};
@@ -58,6 +60,12 @@ enum Command {
         /// Remove all current rules first
         #[arg(long)]
         replace: bool,
+    },
+    /// Show the built-in defaults for this CPU
+    Defaults {
+        /// Save the starter rules for apps found on this PC
+        #[arg(long)]
+        apply: bool,
     },
     /// Watch for apps and apply the saved rules
     Daemon,
@@ -134,7 +142,36 @@ fn run(command: Option<Command>) -> Result<(), String> {
             rules.import_into(&path, replace)?;
             println!("imported {total}");
         }
+        Command::Defaults { apply } => defaults(&path, &topology, apply)?,
         Command::Daemon => daemon::run(&path, &topology, &AtomicBool::new(false))?,
+    }
+    Ok(())
+}
+
+fn defaults(path: &Path, topology: &Topology, apply: bool) -> Result<(), String> {
+    let cpu = CpuDefaults::detect().ok_or("there are no defaults for this CPU yet")?;
+    cpu.check(topology)
+        .map_err(|e| format!("the {} defaults do not fit: {e}", cpu.model))?;
+    let starters = cpu_defaults::starter_rules(&Rules::load(path)?);
+    println!("{}", cpu.model);
+    println!("games: {}", cpu.games);
+    println!("starter rules:");
+    for rule in &starters {
+        let note = match (rule.has_rule, rule.found) {
+            (true, _) => "already has a rule",
+            (false, true) => "found",
+            (false, false) => "not found",
+        };
+        println!("  {:<20} {:<8} {note}", rule.name, cpu.cores(rule.role));
+    }
+    if apply {
+        let chosen = starters.iter().filter(|r| r.found && !r.has_rule);
+        let rules = cpu_defaults::to_rules(chosen, cpu);
+        let total = config_menu::count(rules.rules.len());
+        if !rules.rules.is_empty() {
+            rules.import_into(path, false)?;
+        }
+        println!("added {total}");
     }
     Ok(())
 }

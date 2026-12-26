@@ -2,6 +2,7 @@
 
 use crate::charts::{self, History};
 use crate::config_menu::ConfigMenu;
+use crate::cpu_defaults::CpuDefaults;
 use crate::daemon;
 use crate::lasso_menu::{self, Action, Outcome, Picker, PickerResult, Target};
 use crate::stats::{self, AppGroup, Sampler, SortKey};
@@ -19,6 +20,10 @@ const REFRESH: Duration = Duration::from_secs(1);
 
 struct App {
     topology: Arc<Topology>,
+    cpu: Option<&'static CpuDefaults>,
+    /// How the cores differ from what this CPU normally has. Its defaults are
+    /// not offered then, as they may not fit.
+    cpu_problem: Option<String>,
     sampler: Sampler,
     history: History,
     apps: Vec<AppGroup>,
@@ -74,7 +79,10 @@ impl App {
                 }
             }
         });
+        let cpu = CpuDefaults::detect();
         let mut app = Self {
+            cpu,
+            cpu_problem: cpu.and_then(|c| c.check(&topology).err()),
             topology,
             sampler: Sampler::default(),
             history: History::default(),
@@ -136,12 +144,26 @@ impl App {
         }
     }
 
+    fn usable_cpu(&self) -> Option<&'static CpuDefaults> {
+        self.cpu.filter(|_| self.cpu_problem.is_none())
+    }
+
     fn summary(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
             ui.heading("CPU usage");
             ui.weak(format!("{:.0}%", self.history.latest()));
+            if let (Some(cpu), Some(problem)) = (self.cpu, &self.cpu_problem) {
+                let color = ui.visuals().warn_fg_color;
+                ui.colored_label(color, "Unusual core layout")
+                    .on_hover_text(format!(
+                        "On this {}, {problem}. Cores may be turned off in the BIOS, or \
+                         Linux may not be reporting them correctly.",
+                        cpu.model
+                    ));
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                self.config_menu.button(ui);
+                let cpu = self.usable_cpu();
+                self.config_menu.button(ui, cpu, &self.rules_path);
                 ui.separator();
                 if let Some(e) = &*self.watcher.error.lock().unwrap() {
                     ui.colored_label(ui.visuals().error_fg_color, format!("Watcher failed: {e}"));
@@ -194,6 +216,7 @@ impl App {
             });
         });
         let mut action = None;
+        let games = self.usable_cpu().map(|c| c.games);
         let row_ctx = &ui.ctx().clone();
         let right = Layout::right_to_left(Align::Center);
         TableBuilder::new(ui)
@@ -288,7 +311,7 @@ impl App {
                     }
                     response.context_menu(|ui| {
                         if let Some(target) = target {
-                            action = lasso_menu::show(ui, target, &self.topology);
+                            action = lasso_menu::show(ui, target, &self.topology, games);
                         }
                     });
                 });
