@@ -1,0 +1,23 @@
+[package]
+name = "linux-lasso"
+version = "0.1.0"
+edition = "2024"
+description = "Process Lasso, but for Linux: keep apps on the CPU cores you choose"
+
+[[bin]]
+name = "linux-lasso"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+eframe = { version = "0.38", default-features = false, features = ["accesskit", "default_fonts", "glow", "wayland", "x11"] }
+egui_extras = { version = "0.38", default-features = false }
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+toml = "0.9"
+
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
