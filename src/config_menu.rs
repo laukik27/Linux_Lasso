@@ -216,10 +216,10 @@ impl ConfigMenu {
                             .show(ui, |ui| {
                                 for rule in &prompt.rules.rules {
                                     ui.label(&rule.app);
-                                    ui.label(label(&rule.cores));
-                                    if topology.resolve(&rule.cores).is_err() {
+                                    ui.label(rule.summary());
+                                    if topology.check(rule.cores.as_deref()).is_err() {
                                         let color = ui.visuals().warn_fg_color;
-                                        ui.colored_label(color, "Not available on this CPU");
+                                        ui.colored_label(color, "Cores not on this CPU");
                                     }
                                     ui.end_row();
                                 }

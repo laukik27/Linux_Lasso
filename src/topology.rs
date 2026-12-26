@@ -93,6 +93,11 @@ impl Topology {
         Self { online, groups, l3 }
     }
 
+    /// Whether a rule's cores exist here; a rule may also have none.
+    pub fn check(&self, spec: Option<&str>) -> Result<(), String> {
+        spec.map_or(Ok(()), |s| self.resolve(s).map(|_| ()))
+    }
+
     /// Resolves a comma-separated mix of group names, CPUs and CPU ranges.
     pub fn resolve(&self, spec: &str) -> Result<CpuSet, String> {
         let mut cpus = CpuSet::new();

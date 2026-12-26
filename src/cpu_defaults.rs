@@ -309,8 +309,8 @@ mod tests {
         };
         let rule = |app: &str, cores: &str| Rule {
             app: app.to_string(),
-            cores: cores.to_string(),
-            enforce: false,
+            cores: Some(cores.to_string()),
+            ..Default::default()
         };
         let firefox = [rule("firefox", "freq"), rule("firefox-bin", "freq")];
         assert_eq!(rules_for("Firefox"), firefox);

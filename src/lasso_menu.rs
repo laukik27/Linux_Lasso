@@ -1,6 +1,7 @@
 //! Lassoing a process from the window: the right-click menu and core picker.
 
 use crate::moved;
+use crate::priority::Priority;
 use crate::process;
 use crate::rules::{Rule, Rules};
 use crate::topology::{CpuSet, Topology, format_list, label};
@@ -39,6 +40,9 @@ pub enum Action {
     RemoveRule,
     /// Turn enforcement of the saved rule on or off.
     Enforce(bool),
+    Priority(Option<Priority>),
+    /// Drop the cores from the saved rule but keep the rest.
+    ClearCores,
 }
 
 impl Target {
@@ -61,7 +65,7 @@ impl Target {
             app: rule.app.clone(),
             names: vec![rule.app.clone()],
             controllable: true,
-            cores: topology.resolve(&rule.cores).ok(),
+            cores: rule.cores.as_ref().and_then(|c| topology.resolve(c).ok()),
             rule: Some(rule.clone()),
         }
     }
@@ -157,6 +161,21 @@ impl Target {
         }
     }
 
+    pub fn set_priority(&self, priority: Option<Priority>, path: &Path) -> Outcome {
+        let mut rules = Rules::load(path)?;
+        rules.set_priority(&self.app, priority);
+        rules.save(path)?;
+        let level = Priority::label(priority).to_lowercase();
+        Ok(format!("{} will always have {level} priority", self.app))
+    }
+
+    pub fn clear_cores(&self, path: &Path) -> Outcome {
+        let mut rules = Rules::load(path)?;
+        rules.clear_cores(&self.app);
+        rules.save(path)?;
+        Ok(format!("{} can use any core again", self.app))
+    }
+
     pub fn remove_rule(&self, path: &Path) -> Outcome {
         let mut rules = Rules::load(path)?;
         rules.remove(&self.app);
@@ -189,7 +208,7 @@ pub fn show(
         return None;
     }
     if let Some(rule) = &target.rule {
-        ui.weak(format!("Always runs on {}", label(&rule.cores)));
+        ui.weak(format!("Rule: {}", rule.summary()));
     }
     ui.separator();
     for (scope, label) in [
@@ -200,10 +219,15 @@ pub fn show(
             action = action.take().or(core_choices(ui, topology, games, scope));
         });
     }
+    ui.menu_button("Priority", |ui| {
+        let current = target.rule.as_ref().and_then(|r| r.priority);
+        action = action.take().or(priority_choices(ui, current));
+    });
     if let Some(rule) = &target.rule {
         ui.separator();
         let mut enforce = rule.enforce;
-        let tick = ui.checkbox(&mut enforce, "Enforce rule");
+        let tick = egui::Checkbox::new(&mut enforce, "Enforce cores");
+        let tick = ui.add_enabled(rule.cores.is_some(), tick);
         if tick.on_hover_text(ENFORCE_HINT).changed() {
             action = Some(Action::Enforce(enforce));
         }
@@ -213,6 +237,29 @@ pub fn show(
     }
     if action.is_some() {
         ui.close();
+    }
+    action
+}
+
+pub fn priority_choices(ui: &mut Ui, current: Option<Priority>) -> Option<Action> {
+    let mut action = None;
+    for (priority, hint) in [
+        (
+            Some(Priority::High),
+            "Gets most of the CPU time when other apps want the same cores. Programs it \
+             started, or was started with, such as a game and Steam, are raised together.",
+        ),
+        (None, "Shares the CPU equally with other apps."),
+        (
+            Some(Priority::Low),
+            "Steps back when other apps want the same cores, and still runs at full speed \
+             when they don't.",
+        ),
+    ] {
+        let choice = ui.selectable_label(current == priority, Priority::label(priority));
+        if choice.on_hover_text(hint).clicked() {
+            action = Some(Action::Priority(priority));
+        }
     }
     action
 }

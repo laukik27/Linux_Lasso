@@ -267,7 +267,7 @@ impl App {
             (Some(Ok(done)), _) => ui.label(done),
             (Some(Err(e)), _) => ui.colored_label(ui.visuals().error_fg_color, e),
             (None, Tab::Running) => ui.weak("Right-click an app to lasso it"),
-            (None, Tab::Saved) => ui.weak("Click an app's cores to change them"),
+            (None, Tab::Saved) => ui.weak("Click an app's cores or priority to change them"),
         };
     }
 
@@ -421,6 +421,8 @@ impl App {
                 self.picker = Some(Picker::new(target, scope, &self.topology));
             }
             Action::Enforce(on) => self.finish(target.set_enforce(on, &self.rules_path)),
+            Action::Priority(p) => self.finish(target.set_priority(p, &self.rules_path)),
+            Action::ClearCores => self.finish(target.clear_cores(&self.rules_path)),
             Action::RemoveRule => self.finish(target.remove_rule(&self.rules_path)),
         }
     }

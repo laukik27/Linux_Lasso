@@ -85,6 +85,41 @@ pub fn affinity(pid: i32) -> io::Result<CpuSet> {
     }
 }
 
+/// Lowers the priority of every thread to at least this `nice` level.
+pub fn lower_nice(pid: i32, nice: i32) -> io::Result<()> {
+    each_thread(pid, |tid| {
+        let current = unsafe { libc::getpriority(libc::PRIO_PROCESS, tid) };
+        if current >= nice {
+            return Ok(());
+        }
+        set_nice(tid, nice)
+    })
+}
+
+/// Usually refused without root, as Linux does not let users raise priorities.
+pub fn reset_nice(pid: i32) -> io::Result<()> {
+    each_thread(pid, |tid| set_nice(tid, 0))
+}
+
+fn set_nice(tid: u32, nice: i32) -> io::Result<()> {
+    if unsafe { libc::setpriority(libc::PRIO_PROCESS, tid, nice) } == 0 {
+        return Ok(());
+    }
+    match io::Error::last_os_error() {
+        e if e.raw_os_error() == Some(libc::ESRCH) => Ok(()),
+        e => Err(e),
+    }
+}
+
+fn each_thread(pid: i32, f: impl Fn(u32) -> io::Result<()>) -> io::Result<()> {
+    for entry in fs::read_dir(format!("/proc/{pid}/task"))? {
+        if let Some(tid) = entry?.file_name().to_str().and_then(|s| s.parse().ok()) {
+            f(tid)?;
+        }
+    }
+    Ok(())
+}
+
 /// Threads that may run on cores outside `cpus`. An app arranging its threads
 /// within them is fine.
 pub fn threads_outside(pid: i32, cpus: &CpuSet) -> io::Result<Vec<i32>> {

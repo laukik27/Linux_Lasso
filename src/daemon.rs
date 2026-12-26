@@ -1,6 +1,7 @@
 //! The watcher: applies saved rules to processes as they start.
 
 use crate::moved;
+use crate::priority::{self, Priority};
 use crate::process;
 use crate::rules::Rules;
 use crate::topology::{CpuSet, Topology, format_list};
@@ -26,14 +27,17 @@ struct Tracked {
     /// Cores we last assigned; None if no rule has applied.
     applied: Option<CpuSet>,
     enforce: bool,
+    priority: Option<Priority>,
     /// Whether putting it back was logged, so that it is only once.
     reported: bool,
 }
 
 struct ActiveRule {
     app: String,
-    cpus: CpuSet,
+    /// None if the rule does not limit the cores.
+    cpus: Option<CpuSet>,
     enforce: bool,
+    priority: Option<Priority>,
 }
 
 /// Runs until the process exits. `active` turns true once this watcher is the
@@ -43,6 +47,7 @@ pub fn run(path: &Path, topology: &Topology, active: &AtomicBool) -> Result<(), 
     active.store(true, Ordering::Relaxed);
     let mut tracked: HashMap<i32, Tracked> = HashMap::new();
     let mut rules: Vec<ActiveRule> = Vec::new();
+    let mut priorities = priority::Manager::new();
     let mut last_modified: Option<Option<SystemTime>> = None;
 
     println!("watching for apps, rules in {}", path.display());
@@ -63,6 +68,17 @@ pub fn run(path: &Path, topology: &Topology, active: &AtomicBool) -> Result<(), 
         if tick % ENFORCE_EVERY == 0 {
             enforce(&mut tracked);
         }
+        if changed || tick % ENFORCE_EVERY == 0 {
+            let wanted = |(pid, t): (&i32, &Tracked)| {
+                Some(priority::Wanted {
+                    pid: *pid,
+                    start: t.start,
+                    priority: t.priority?,
+                })
+            };
+            let wanted: Vec<_> = tracked.iter().filter_map(wanted).collect();
+            priorities.apply(&wanted);
+        }
         thread::sleep(INTERVAL);
     }
     Ok(())
@@ -71,14 +87,17 @@ pub fn run(path: &Path, topology: &Topology, active: &AtomicBool) -> Result<(), 
 fn activate(rules: Rules, topology: &Topology) -> Vec<ActiveRule> {
     let mut active = Vec::new();
     for rule in rules.rules {
-        match topology.resolve(&rule.cores) {
-            Ok(cpus) => active.push(ActiveRule {
-                app: rule.app,
-                cpus,
-                enforce: rule.enforce,
-            }),
-            Err(e) => eprintln!("skipping the rule for {}: {e}", rule.app),
-        }
+        let cpus = rule.cores.map(|cores| topology.resolve(&cores)).transpose();
+        let cpus = cpus.unwrap_or_else(|e| {
+            eprintln!("ignoring the cores of the rule for {}: {e}", rule.app);
+            None
+        });
+        active.push(ActiveRule {
+            app: rule.app,
+            cpus,
+            enforce: rule.enforce,
+            priority: rule.priority,
+        });
     }
     println!("{} rule(s) active", active.len());
     active
@@ -123,13 +142,15 @@ fn check(
         scans: 0,
         applied: None,
         enforce: false,
+        priority: None,
         reported: false,
     });
     t.scans = t.scans.saturating_add(1);
 
     let names = process::names(pid);
     let rule = rules.iter().find(|r| process::matches(&names, &r.app));
-    let wanted = rule.map(|r| r.cpus.clone());
+    let wanted = rule.and_then(|r| r.cpus.clone());
+    t.priority = rule.and_then(|r| r.priority);
     t.enforce = rule.is_some_and(|r| r.enforce);
     if wanted == t.applied {
         return Some(t);
