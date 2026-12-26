@@ -1,15 +1,18 @@
 //! The window: load per core on top, running processes below.
 
-use crate::charts::{self, History};
+use crate::charts::{self, CoreGroup, GAP, History};
 use crate::config_menu::ConfigMenu;
 use crate::cpu_defaults::CpuDefaults;
 use crate::daemon;
+use crate::icons::{self, Icons};
 use crate::lasso_menu::{self, Action, Outcome, Picker, PickerResult, Target};
+use crate::process;
 use crate::rules::{Rule, Rules};
 use crate::rules_view;
 use crate::stats::{self, AppGroup, Sampler, SortKey};
+use crate::theme::{self, CoreNames, triangle};
 use crate::topology::{self, CpuSet, Topology};
-use eframe::egui::{self, Align, Direction, Layout, Rect, RichText, Sense, Ui, vec2};
+use eframe::egui::{self, Align, Direction, Layout, Margin, Rect, RichText, Sense, Ui, vec2};
 use egui_extras::{Column, TableBuilder};
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -19,6 +22,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const REFRESH: Duration = Duration::from_secs(1);
+/// How long a message about a finished change stays.
+const MESSAGE: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
@@ -28,6 +33,8 @@ enum Tab {
 
 struct App {
     topology: Arc<Topology>,
+    cpu_name: String,
+    core_names: CoreNames,
     cpu: Option<&'static CpuDefaults>,
     /// How the cores differ from what this CPU normally has. Its defaults are
     /// not offered then, as they may not fit.
@@ -50,9 +57,10 @@ struct App {
     /// The process whose right-click menu was opened last.
     target: Option<Target>,
     picker: Option<Picker>,
+    icons: Icons,
     config_menu: ConfigMenu,
-    /// Result of the last change, shown above the table.
-    outcome: Option<Outcome>,
+    /// Result of the last change, and when it was made.
+    outcome: Option<(Outcome, Instant)>,
 }
 
 /// State shared with the watcher thread.
@@ -66,14 +74,18 @@ pub fn run(rules_path: PathBuf, topology: Topology) -> Result<(), String> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_app_id("linux-lasso")
+            .with_icon(icons::window_icon())
             .with_inner_size([960.0, 720.0])
-            .with_min_inner_size([560.0, 400.0]),
+            .with_min_inner_size([640.0, 440.0]),
         ..Default::default()
     };
     eframe::run_native(
         "Linux Lasso",
         options,
-        Box::new(move |_| Ok(Box::new(App::new(rules_path, topology)))),
+        Box::new(move |cc| {
+            theme::apply(&cc.egui_ctx);
+            Ok(Box::new(App::new(rules_path, topology)))
+        }),
     )
     .map_err(|e| format!("cannot open the window: {e} (see `linux-lasso --help` for commands)"))
 }
@@ -95,6 +107,8 @@ impl App {
         let mut app = Self {
             cpu,
             cpu_problem: cpu.and_then(|c| c.check(&topology).err()),
+            cpu_name: cpu_name(),
+            core_names: CoreNames::new(&topology),
             topology,
             sampler: Sampler::default(),
             history: History::default(),
@@ -111,6 +125,7 @@ impl App {
             search: String::new(),
             target: None,
             picker: None,
+            icons: Icons::default(),
             config_menu: ConfigMenu::default(),
             outcome: None,
         };
@@ -139,7 +154,7 @@ impl App {
     }
 
     fn finish(&mut self, outcome: Outcome) {
-        self.outcome = Some(outcome);
+        self.outcome = Some((outcome, Instant::now()));
         self.reload_rules();
     }
 
@@ -149,14 +164,14 @@ impl App {
 
     fn sort_header(&mut self, ui: &mut Ui, label: &str, key: SortKey, hint: &str) {
         let selected = self.sort_key == key;
-        let button = egui::Button::new(RichText::new(label).strong()).frame(false);
+        let button = egui::Button::new(theme::bold(label)).frame(false);
         let clicked = ui.add(button).on_hover_text(hint).clicked();
         if selected {
             let direction = match self.ascending {
                 true => Direction::BottomUp,
                 false => Direction::TopDown,
             };
-            triangle(ui, direction);
+            arrow(ui, direction);
         }
         if clicked {
             // A new column starts in its useful direction: A to Z, busiest first.
@@ -174,10 +189,11 @@ impl App {
         self.cpu.filter(|_| self.cpu_problem.is_none())
     }
 
-    fn summary(&mut self, ui: &mut Ui) {
+    fn header(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
-            ui.heading("CPU usage");
-            ui.weak(format!("{:.0}%", self.history.latest()));
+            self.icons.show(ui, "linux-lasso", &[], None);
+            ui.heading(&self.cpu_name);
+            ui.weak(format!("{} threads", self.topology.online.len()));
             if let (Some(cpu), Some(problem)) = (self.cpu, &self.cpu_problem) {
                 let color = ui.visuals().warn_fg_color;
                 ui.colored_label(color, "Unusual core layout")
@@ -190,14 +206,24 @@ impl App {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let cpu = self.usable_cpu();
                 self.config_menu.button(ui, cpu, &self.rules_path);
-                ui.separator();
-                if let Some(e) = &*self.watcher.error.lock().unwrap() {
-                    ui.colored_label(ui.visuals().error_fg_color, format!("Watcher failed: {e}"));
+                ui.add_space(4.0);
+                let colors = theme::palette(ui);
+                let (color, text, hint) = if let Some(e) = &*self.watcher.error.lock().unwrap() {
+                    let text = "Rules are not applied";
+                    (colors.error, text, format!("The watcher failed: {e}"))
                 } else if self.watcher.active.load(Ordering::Relaxed) {
-                    ui.weak("Rules applied by this window");
+                    let hint = "The background service is not running, so your rules stop \
+                                applying to new apps when you close this window.";
+                    (colors.warn, "Rules active in this window", hint.to_string())
                 } else {
-                    ui.weak("Rules applied by the background service");
-                }
+                    let hint = "The background service applies your rules, even when this \
+                                window is closed.";
+                    (colors.accent, "Rules active", hint.to_string())
+                };
+                let status = ui.add(egui::Label::new(RichText::new(text).weak()).selectable(false));
+                let (dot, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
+                ui.painter().circle_filled(dot.center(), 4.0, color);
+                status.on_hover_text(hint);
             });
         });
         if let Some(e) = &self.sample_error {
@@ -208,37 +234,56 @@ impl App {
         }
     }
 
-    /// Labelled sets of cores that share an L3 cache, or one unlabelled set.
-    fn core_groups(&self) -> Vec<(String, Vec<usize>)> {
-        if self.topology.l3.len() > 1 {
-            let groups = &self.topology.groups;
-            let label = |(i, (cpus, kib)): (usize, &(CpuSet, u64))| {
-                let within = |g: &str| groups.get(g).is_some_and(|g| cpus.is_subset(g));
-                let name = ["3dcache", "freq"].into_iter().find(|g| within(g));
-                let name = topology::label(name.unwrap_or(&format!("ccd{i}")));
-                let name = format!("{name} ({} MB L3)", kib / 1024);
-                (name, cpus.iter().copied().collect())
-            };
-            self.topology.l3.iter().enumerate().map(label).collect()
-        } else {
-            vec![(
-                String::new(),
-                self.topology.online.iter().copied().collect(),
-            )]
+    /// Sets of cores that share an L3 cache, or one set of all cores.
+    fn core_groups(&self) -> Vec<CoreGroup> {
+        if self.topology.l3.len() < 2 {
+            return vec![CoreGroup {
+                spec: None,
+                title: "Cores".to_string(),
+                cpus: self.topology.online.iter().copied().collect(),
+            }];
         }
+        let groups = &self.topology.groups;
+        let group = |(i, (cpus, kib)): (usize, &(CpuSet, u64))| {
+            let within = |g: &&str| groups.get(*g).is_some_and(|g| cpus.is_subset(g));
+            let name = ["3dcache", "freq"].into_iter().find(within);
+            let spec = name.map_or(format!("ccd{i}"), String::from);
+            CoreGroup {
+                title: format!("{} ({} MB L3)", topology::label(&spec), kib / 1024),
+                spec: Some(spec),
+                cpus: cpus.iter().copied().collect(),
+            }
+        };
+        self.topology.l3.iter().enumerate().map(group).collect()
     }
 
-    /// The two tabs with the search box they share, and a line for messages.
+    /// The two tabs with the search box they share, and a hint.
     fn tabs(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
             let rules = self.rules.as_ref().map_or(0, |r| r.rules.len());
-            for (tab, title) in [
-                (Tab::Running, format!("Running apps ({})", self.apps.len())),
-                (Tab::Saved, format!("Saved rules ({rules})")),
-            ] {
-                let title = RichText::new(title).size(16.0);
-                ui.selectable_value(&mut self.tab, tab, title);
-            }
+            let colors = theme::palette(ui);
+            let group = egui::Frame::new()
+                .fill(colors.background)
+                .corner_radius(8)
+                .inner_margin(Margin::same(3));
+            group.show(ui, |ui| {
+                ui.spacing_mut().item_spacing.x = 3.0;
+                for (tab, title, count) in [
+                    (Tab::Running, "Running apps", self.apps.len()),
+                    (Tab::Saved, "Saved rules", rules),
+                ] {
+                    let selected = self.tab == tab;
+                    let (title, fill) = match selected {
+                        true => (theme::bold(title), colors.hovered),
+                        false => (RichText::new(title), egui::Color32::TRANSPARENT),
+                    };
+                    let count = RichText::new(count.to_string()).color(colors.dim);
+                    let button = egui::Button::new((title, count)).fill(fill).selected(false);
+                    if ui.add(button).clicked() {
+                        self.tab = tab;
+                    }
+                }
+            });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let find = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::F);
                 let find = ui.input_mut(|i| i.consume_shortcut(&find));
@@ -246,14 +291,29 @@ impl App {
                     Tab::Running => "Search name or PID",
                     Tab::Saved => "Search app or cores",
                 };
-                let clear = egui::Button::new("Clear");
-                if ui.add_enabled(!self.search.is_empty(), clear).clicked() {
-                    self.search.clear();
-                }
                 let search = egui::TextEdit::singleline(&mut self.search)
                     .hint_text(hint)
-                    .desired_width(170.0);
+                    .desired_width(180.0)
+                    .margin(Margin {
+                        left: 8,
+                        right: CLEAR as i8,
+                        top: 5,
+                        bottom: 5,
+                    });
                 let search = ui.add(search);
+                // Inside the box, and after it: a button that comes and goes
+                // before it would make the box lose the focus.
+                let corner = search.rect.with_min_x(search.rect.right() - CLEAR);
+                let inside = egui::UiBuilder::new()
+                    .max_rect(corner)
+                    .layout(Layout::centered_and_justified(Direction::LeftToRight));
+                if !self.search.is_empty()
+                    && ui
+                        .scope_builder(inside, |ui| close_button(ui, "Clear the search"))
+                        .inner
+                {
+                    self.search.clear();
+                }
                 if find {
                     search.request_focus();
                 }
@@ -263,12 +323,53 @@ impl App {
                 }
             });
         });
-        match (&self.outcome, self.tab) {
-            (Some(Ok(done)), _) => ui.label(done),
-            (Some(Err(e)), _) => ui.colored_label(ui.visuals().error_fg_color, e),
-            (None, Tab::Running) => ui.weak("Right-click an app to lasso it"),
-            (None, Tab::Saved) => ui.weak("Click an app's cores or priority to change them"),
+        ui.weak(match self.tab {
+            Tab::Running => "Right-click an app to lasso it",
+            Tab::Saved => "Click an app's cores or priority to change them",
+        });
+        ui.add_space(2.0);
+    }
+
+    /// What the last change did. Errors stay until they are closed.
+    fn message(&mut self, ctx: &egui::Context) {
+        let Some((outcome, since)) = &self.outcome else {
+            return;
         };
+        let left = MESSAGE.saturating_sub(since.elapsed());
+        if outcome.is_ok() && left.is_zero() {
+            self.outcome = None;
+            return;
+        }
+        let mut close = false;
+        egui::Area::new(egui::Id::unique("message"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_BOTTOM, vec2(0.0, -20.0))
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style())
+                    .inner_margin(Margin::symmetric(14, 8))
+                    .show(ui, |ui| {
+                        ui.set_max_width((ctx.content_rect().width() - 80.0).min(560.0));
+                        ui.horizontal(|ui| {
+                            let colors = theme::palette(ui);
+                            let (color, text) = match outcome {
+                                Ok(done) => (colors.accent, done),
+                                Err(e) => (colors.error, e),
+                            };
+                            let (dot, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
+                            ui.painter().circle_filled(dot.center(), 4.0, color);
+                            // Leaves room for the close button.
+                            let width = ui.available_width() - 34.0;
+                            ui.scope(|ui| {
+                                ui.set_max_width(width);
+                                ui.add(egui::Label::new(text).wrap());
+                            });
+                            close = close_button(ui, "Close");
+                        });
+                    });
+            });
+        if close {
+            self.outcome = None;
+        }
     }
 
     fn rules_table(&mut self, ui: &mut Ui) {
@@ -281,10 +382,9 @@ impl App {
             }
         };
         if rules.is_empty() {
-            ui.label(
-                "No rules yet. Right-click an app under Running apps, or add some from \
-                 Rules > Starter rules.",
-            );
+            let hint = "Right-click an app under Running apps, or add some from \
+                        Rules > Starter rules.";
+            empty(ui, "No rules yet", hint);
             return;
         }
         let mut shown: Vec<&Rule> = rules.iter().filter(|r| r.found_by(&self.search)).collect();
@@ -294,7 +394,8 @@ impl App {
             return;
         }
         let games = self.usable_cpu().map(|c| c.games);
-        let change = rules_view::show(ui, &shown, &self.apps, &self.topology, games);
+        let icons = &mut self.icons;
+        let change = rules_view::show(ui, &shown, &self.apps, &self.topology, games, icons);
         if let Some((target, action)) = change {
             self.act(target, action);
         }
@@ -307,21 +408,22 @@ impl App {
         }
         let mut action = None;
         let games = self.usable_cpu().map(|c| c.games);
+        let colors = theme::palette(ui);
         let row_ctx = &ui.ctx().clone();
         let right = Layout::right_to_left(Align::Center);
         TableBuilder::new(ui)
-            .striped(true)
             .sense(Sense::click())
             .auto_shrink(false)
+            .min_scrolled_height(0.0)
             .cell_layout(Layout::left_to_right(Align::Center))
-            .column(Column::remainder().at_least(160.0).clip(true))
-            .column(Column::exact(80.0))
-            .column(Column::exact(100.0))
-            .column(Column::exact(170.0).clip(true))
-            .header(24.0, |mut header| {
+            .column(Column::remainder().at_least(150.0).clip(true))
+            .column(Column::exact(72.0))
+            .column(Column::exact(84.0))
+            .column(Column::exact(168.0).clip(true))
+            .header(28.0, |mut header| {
                 header.col(|ui| self.sort_header(ui, "Name", SortKey::Name, "Sort by name"));
                 header.col(|ui| {
-                    ui.with_layout(right, |ui| ui.strong("PID"));
+                    ui.with_layout(right, |ui| ui.label(theme::bold("PID")));
                 });
                 header.col(|ui| {
                     let hint =
@@ -331,8 +433,8 @@ impl App {
                     });
                 });
                 header.col(|ui| {
-                    ui.add_space(16.0);
-                    ui.strong("Allowed cores");
+                    ui.add_space(12.0);
+                    ui.label(theme::bold("Allowed cores"));
                 });
             })
             .body(|body| {
@@ -346,9 +448,11 @@ impl App {
                 }
                 let target = &mut self.target;
                 let expanded = &mut self.expanded;
+                let icons = &mut self.icons;
+                let rules = self.rules.as_ref().map_or(&[][..], |r| &r.rules);
                 // Selectable text would take the clicks meant for the row.
-                let text = |s: &str| egui::Label::new(s).selectable(false);
-                body.rows(20.0, rows.len(), |mut row| {
+                let text = |s: RichText| egui::Label::new(s).selectable(false);
+                body.rows(27.0, rows.len(), |mut row| {
                     let (app, child) = rows[row.index()];
                     let count = app.processes.len();
                     // An app with one process is shown as just that process.
@@ -363,28 +467,73 @@ impl App {
                                 true => Direction::TopDown,
                                 false => Direction::LeftToRight,
                             };
-                            triangle(ui, direction);
-                            ui.add(text(&format!("{} ({count})", app.name)).truncate());
+                            arrow(ui, direction);
+                            let first = &app.processes[0];
+                            icons.show(ui, &app.name, &first.names, Some(first.pid));
+                            ui.add(text(RichText::new(&app.name)).truncate());
+                            ui.add(text(RichText::new(count.to_string()).weak()));
                         } else {
                             // Line names up with those that have a triangle.
-                            let indent = if child.is_some() { 2.0 } else { 1.0 };
-                            ui.add_space(indent * (TRIANGLE + ui.spacing().item_spacing.x));
-                            ui.add(text(&app.name).truncate());
+                            ui.add_space(TRIANGLE + ui.spacing().item_spacing.x);
+                            let name = RichText::new(&app.name);
+                            match (child, process) {
+                                (None, Some(p)) => {
+                                    icons.show(ui, &app.name, &p.names, Some(p.pid));
+                                }
+                                // Line child names up with that of their app.
+                                _ => {
+                                    ui.add_space(icons::SIZE + ui.spacing().item_spacing.x);
+                                }
+                            }
+                            let name = if child.is_some() { name.weak() } else { name };
+                            ui.add(text(name).truncate());
+                        }
+                        let names = &process.unwrap_or(&app.processes[0]).names;
+                        let rule = rules.iter().find(|r| process::matches(names, &r.app));
+                        if let (None, Some(rule)) = (child, rule) {
+                            let chip = RichText::new(" Rule ")
+                                .small()
+                                .color(colors.accent)
+                                .background_color(colors.accent.gamma_multiply(0.15));
+                            ui.add(text(chip)).on_hover_text(rule.summary());
                         }
                     });
                     row.col(|ui| {
                         let pid = pid.map_or(String::new(), |p| p.to_string());
-                        ui.with_layout(right, |ui| ui.add(text(&pid)));
+                        ui.with_layout(right, |ui| ui.add(text(RichText::new(pid).weak())));
                     });
                     row.col(|ui| {
                         let load = process.map_or(app.load, |p| p.load);
-                        ui.with_layout(right, |ui| ui.add(text(&format!("{load:.2}%"))));
+                        // Idle apps fade back, so the busy ones stand out.
+                        let load_text = RichText::new(format!("{load:.2}%"));
+                        let load_text = match load < 0.05 {
+                            true => load_text.weak(),
+                            false => load_text,
+                        };
+                        ui.with_layout(right, |ui| ui.add(text(load_text)));
                     });
                     row.col(|ui| {
                         let cores = process.map(|p| p.cores.as_str());
-                        let cores = cores.or(app.cores.as_deref()).unwrap_or("Mixed");
-                        ui.add_space(16.0);
-                        ui.add(text(cores).truncate());
+                        let cores = cores.or(app.cores.as_deref());
+                        ui.add_space(12.0);
+                        // Every app has a dot's worth of space, to line them up.
+                        let (dot, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
+                        let Some(cores) = cores else {
+                            ui.add(text(RichText::new("Mixed").weak())).on_hover_text(
+                                "Its processes run on different cores. Click the app to see them.",
+                            );
+                            return;
+                        };
+                        let (group, name) = self.core_names.describe(cores);
+                        if let Some(color) = group.and_then(|g| colors.group(g)) {
+                            ui.painter().circle_filled(dot.center(), 4.0, color);
+                        }
+                        let name = match group {
+                            Some("all") => RichText::new(name).weak(),
+                            _ => RichText::new(name),
+                        };
+                        ui.add(text(name).truncate())
+                            .on_hover_text(format!("Cores {cores}"));
                     });
                     let response = row.response();
                     if response.clicked() && process.is_none() && !expanded.remove(&app.name) {
@@ -444,26 +593,73 @@ impl App {
     }
 }
 
+/// Shown in place of a table without rows.
+fn empty(ui: &mut Ui, title: &str, hint: &str) {
+    ui.add_space((ui.available_height() * 0.3).min(90.0));
+    ui.vertical_centered(|ui| {
+        ui.heading(title);
+        ui.weak(hint);
+    });
+    ui.allocate_space(ui.available_size());
+}
+
 fn no_match(ui: &mut Ui, search: &str) {
-    ui.label(format!("Nothing matches \"{}\"", search.trim()));
+    let title = format!("Nothing matches \"{}\"", search.trim());
+    empty(ui, &title, "Press Esc in the search box to clear it.");
+}
+
+/// A small cross. `name` also describes it to screen readers.
+pub fn close_button(ui: &mut Ui, name: &str) -> bool {
+    let cross = egui::Atom::paint(vec2(9.0, 9.0), |ui, args| {
+        let stroke = (1.5, args.fallback_text_color);
+        let area = args.rect;
+        ui.painter()
+            .line_segment([area.left_top(), area.right_bottom()], stroke);
+        ui.painter()
+            .line_segment([area.right_top(), area.left_bottom()], stroke);
+    });
+    let button = ui.scope(|ui| {
+        // Quiet until it is pointed at, as a table can have many.
+        ui.visuals_mut().widgets.inactive.fg_stroke.color = theme::palette(ui).dim;
+        ui.add(egui::Button::new(cross).frame_when_inactive(false))
+    });
+    let button = button.inner;
+    button.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
+    button.on_hover_text(name).clicked()
+}
+
+/// The CPU's name without the parts that every CPU has.
+fn cpu_name() -> String {
+    let info = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
+    let line = info.lines().find(|l| l.starts_with("model name"));
+    let name = line.and_then(|l| l.split_once(':')).map_or("", |l| l.1);
+    short_cpu_name(name)
+}
+
+fn short_cpu_name(name: &str) -> String {
+    let name = name.replace("(R)", "").replace("(TM)", "");
+    let keep =
+        |word: &&str| !["AMD", "CPU", "Processor"].contains(word) && !word.ends_with("-Core");
+    let words: Vec<_> = name.split_whitespace().filter(keep).collect();
+    match words.is_empty() {
+        true => "CPU".to_string(),
+        false => words.join(" "),
+    }
 }
 
 const TRIANGLE: f32 = 8.0;
+/// Space for the cross at the end of the search box.
+const CLEAR: f32 = 28.0;
 
-/// Drawn as a shape because the bundled fonts do not reliably have arrows.
-fn triangle(ui: &mut Ui, points_to: Direction) {
+fn arrow(ui: &mut Ui, points_to: Direction) {
     let (area, _) = ui.allocate_exact_size(vec2(TRIANGLE, TRIANGLE), Sense::hover());
-    let flat = Rect::from_center_size(area.center(), vec2(TRIANGLE, 6.0));
-    let tall = Rect::from_center_size(area.center(), vec2(6.0, TRIANGLE));
-    let points = match points_to {
-        Direction::BottomUp => [flat.left_bottom(), flat.center_top(), flat.right_bottom()],
-        Direction::TopDown => [flat.left_top(), flat.right_top(), flat.center_bottom()],
-        Direction::LeftToRight => [tall.left_top(), tall.right_center(), tall.left_bottom()],
-        Direction::RightToLeft => [tall.right_top(), tall.right_bottom(), tall.left_center()],
+    let size = match points_to {
+        Direction::BottomUp | Direction::TopDown => vec2(TRIANGLE, 5.0),
+        _ => vec2(5.0, TRIANGLE),
     };
-    let color = ui.visuals().strong_text_color();
-    let shape = egui::Shape::convex_polygon(points.to_vec(), color, egui::Stroke::NONE);
-    ui.painter().add(shape);
+    let area = Rect::from_center_size(area.center(), size);
+    let color = theme::palette(ui).dim;
+    ui.painter().add(triangle(area, points_to, color));
 }
 
 impl eframe::App for App {
@@ -476,23 +672,47 @@ impl eframe::App for App {
         }
         ui.ctx()
             .request_repaint_after(REFRESH.saturating_sub(self.sampled.elapsed()));
-        egui::CentralPanel::default().show(ui, |ui| {
-            self.summary(ui);
-            ui.add_space(6.0);
+        self.icons.update(ui.ctx());
+        let margin = Margin::same(GAP as i8 + 4);
+        let panel = egui::Frame::central_panel(ui.style()).inner_margin(margin);
+        egui::CentralPanel::default().frame(panel).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = GAP;
+            let compact = ui.available_height() < 600.0;
+            self.header(ui);
             let groups = self.core_groups();
-            charts::show(ui, &self.history, &groups, &self.sampler.core_load);
-            ui.add_space(10.0);
-            self.tabs(ui);
-            match self.tab {
-                Tab::Running => self.process_table(ui),
-                Tab::Saved => self.rules_table(ui),
-            }
+            let load = &self.sampler.core_load;
+            charts::show(ui, &self.history, &groups, load, compact);
+            theme::card(ui).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 5.0;
+                self.tabs(ui);
+                match self.tab {
+                    Tab::Running => self.process_table(ui),
+                    Tab::Saved => self.rules_table(ui),
+                }
+            });
         });
         let ctx = ui.ctx().clone();
+        self.message(&ctx);
         self.core_picker(&ctx);
         let config = &mut self.config_menu;
         if let Some(outcome) = config.update(&ctx, &self.rules_path, &self.topology) {
             self.finish(outcome);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shortens_cpu_names() {
+        let short = short_cpu_name;
+        assert_eq!(
+            short(" AMD Ryzen 9 9950X3D 16-Core Processor"),
+            "Ryzen 9 9950X3D"
+        );
+        assert_eq!(short("Intel(R) Core(TM) i5-9400 CPU"), "Intel Core i5-9400");
+        assert_eq!(short(""), "CPU");
     }
 }

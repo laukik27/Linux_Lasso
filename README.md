@@ -55,10 +55,11 @@ cd Linux_Lasso
 cargo build --release
 ```
 
-Install the program and its app menu entry for your user:
+Install the program, its icon and its app menu entry for your user:
 
 ```bash
 install -Dm755 target/release/linux-lasso ~/.local/bin/linux-lasso
+install -Dm644 contrib/linux-lasso.svg ~/.local/share/icons/hicolor/scalable/apps/linux-lasso.svg
 install -Dm644 contrib/linux-lasso.desktop ~/.local/share/applications/linux-lasso.desktop
 ```
 
@@ -82,7 +83,9 @@ systemctl --user restart linux-lasso
 
 Open **Linux Lasso** from your app menu, or run `linux-lasso`.
 
-**Running apps** lists what is running now. Right-click an app to:
+The top of the window shows your CPU, its total use and the load on each core. The dot beside **Rules active** shows whether the background service is applying your rules; point at it for details. Blue stands for 3D Cache cores and orange for Freq cores throughout the window.
+
+**Running apps** lists what is running now, and marks apps that have a rule. Point at an app's allowed cores to see their numbers. Right-click an app to:
 
 - **Always run on** certain cores, which saves a rule for every process with that name
 - **Move for now to** certain cores, which lasts until the app closes
@@ -91,9 +94,11 @@ Open **Linux Lasso** from your app menu, or run `linux-lasso`.
 
 Click an app with several processes to expand it. Right-clicking one of those processes lets you move only that one.
 
-**Saved rules** lists every rule, including those for apps that aren't running. Click a rule's cores or priority to change them, or tick **Enforce** to keep the app on them.
+**Saved rules** lists every rule, including those for apps that aren't running. Click a rule's cores or priority to change them, tick **Enforce** to keep the app on its cores, or click the cross to remove the rule.
 
-The **Rules** button has the starter rules, import and export.
+The **Rules** button has the starter rules, import and export. The window uses your desktop's font, and follows its light or dark mode where the desktop reports it.
+
+Icons come from your icon theme, and from Steam's own files for its games. Background programs without an icon show a small outline instead, and so does a game with a saved rule until it runs while the window is open.
 
 | Shortcut | Action |
 |---|---|
@@ -240,6 +245,7 @@ journalctl --user -u linux-lasso -f
 systemctl --user disable --now linux-lasso
 rm ~/.config/systemd/user/linux-lasso.service
 rm ~/.local/share/applications/linux-lasso.desktop
+rm ~/.local/share/icons/hicolor/scalable/apps/linux-lasso.svg
 rm ~/.local/bin/linux-lasso
 ```
 
@@ -265,8 +271,10 @@ cargo fmt
 | `src/cpu_defaults.rs` | Defaults and starter rules for known CPUs |
 | `src/stats.rs` | CPU use per core and per app |
 | `src/gui.rs` | Main window |
+| `src/icons.rs` | Finding and drawing app icons |
+| `src/theme.rs` | Colors, fonts and shared parts of the window's look |
 | `src/charts.rs`, `src/lasso_menu.rs`, `src/rules_view.rs`, `src/config_menu.rs` | Parts of the window |
-| `contrib/` | systemd service and app menu entry |
+| `contrib/` | systemd service, app menu entry and icon |
 
 Bug reports are welcome. Please include your CPU model, your distro and the output of `linux-lasso topology`.
 

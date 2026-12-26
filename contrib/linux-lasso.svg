@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="background" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2f3a48"/>
+      <stop offset="1" stop-color="#171c23"/>
+    </linearGradient>
+  </defs>
+  <rect x="6" y="6" width="116" height="116" rx="27" fill="url(#background)"/>
+  <!-- The loose end, thrown upwards. -->
+  <path d="M108 62c8-14-10-20-3-42" fill="none" stroke="#f08c3c" stroke-width="7" stroke-linecap="round"/>
+  <!-- The far side of the rope, behind the chip. -->
+  <path d="M17 66C17 51 38 41 64 41s47 10 47 25" fill="none" stroke="#b85f1f" stroke-width="9"/>
+  <!-- The chip. -->
+  <path d="M48 24v80M64 24v80M80 24v80" stroke="#8fa3b8" stroke-width="7" stroke-linecap="round"/>
+  <rect x="35" y="32" width="58" height="64" rx="10" fill="#3d8fec"/>
+  <rect x="46" y="43" width="36" height="42" rx="5" fill="#cfe4fc"/>
+  <!-- The near side of the rope, with the knot. -->
+  <path d="M17 66c0 15 21 25 47 25s47-10 47-25" fill="none" stroke="#171c23" stroke-width="15"/>
+  <path d="M17 64v2c0 15 21 25 47 25s47-10 47-25v-2" fill="none" stroke="#f08c3c" stroke-width="9"/>
+  <rect x="103" y="55" width="16" height="13" rx="4" fill="#ffb070"/>
+</svg>

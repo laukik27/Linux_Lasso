@@ -3,6 +3,7 @@ mod config_menu;
 mod cpu_defaults;
 mod daemon;
 mod gui;
+mod icons;
 mod lasso_menu;
 mod moved;
 mod priority;
@@ -10,6 +11,7 @@ mod process;
 mod rules;
 mod rules_view;
 mod stats;
+mod theme;
 mod topology;
 
 use clap::{Parser, Subcommand, ValueEnum};
